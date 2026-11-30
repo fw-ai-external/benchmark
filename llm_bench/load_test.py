@@ -4341,10 +4341,17 @@ class LengthSampler:
         elif self.distribution == "exponential":
             self.sample_func = lambda: int(random.expovariate(1 / self.mean))
         elif self.distribution == "uniform":
+            mn = max(1, self.mean - int(self.alpha * self.mean))
             mx = self.mean + int(self.alpha * self.mean)
             if self.cap is not None:
                 mx = min(mx, self.cap)
-            self.sample_func = lambda: random.randint(max(1, self.mean - int(self.alpha * self.mean)), mx)
+            if mx < mn:
+                # Otherwise every request fails in random.randint with "empty range"
+                raise ValueError(
+                    f"--max-tokens-cap {self.cap} is below the uniform distribution's lower bound {mn} "
+                    f"(--max-tokens {self.mean}, --max-tokens-range {self.alpha})"
+                )
+            self.sample_func = lambda: random.randint(mn, mx)
         elif self.distribution == "constant":
             self.sample_func = None
         elif self.distribution == "normal":
