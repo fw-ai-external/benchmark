@@ -17,6 +17,7 @@ import os
 import random
 import secrets
 import sys
+import tempfile
 import threading
 import traceback
 from typing import Any, Optional
@@ -7570,9 +7571,15 @@ def _append_summary_row(path: str, entries: dict) -> None:
         with open(path, "a", newline="") as f:
             csv.DictWriter(f, fieldnames=header, restval="").writerow(entries)
     except Exception as e:
-        fallback = f"{path}.{int(time.time())}.csv"
-        logger.error(f"--summary-file {path}: couldn't append the row ({e!r}); writing it to {fallback}")
-        with open(fallback, "w", newline="") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            newline="",
+            dir=os.path.dirname(path) or ".",
+            prefix=f"{os.path.basename(path)}.{int(time.time())}.",
+            suffix=".csv",
+            delete=False,
+        ) as f:
+            logger.error(f"--summary-file {path}: couldn't append the row ({e!r}); writing it to {f.name}")
             writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()
             writer.writerow(entries)
