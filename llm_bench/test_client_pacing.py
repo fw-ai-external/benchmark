@@ -275,6 +275,22 @@ def test_summary_file_append_never_drops_the_row(tmp_path, caplog) -> None:
     assert len(saved) == 1 and saved[0].read_text().splitlines() == ["x", "2"]
 
 
+def test_summary_fallback_preserves_multiple_rows(tmp_path, monkeypatch) -> None:
+    from load_test import append_summary_row
+
+    blocked = tmp_path / "dir.csv"
+    blocked.mkdir()
+    monkeypatch.setattr("load_test.time.time", lambda: 1000)
+
+    append_summary_row(str(blocked), {"x": 1})
+    append_summary_row(str(blocked), {"x": 2})
+
+    assert sorted(path.read_text().splitlines() for path in tmp_path.glob("dir.csv.*.csv")) == [
+        ["x", "1"],
+        ["x", "2"],
+    ]
+
+
 def test_prompt_token_estimate_is_once_per_process_without_tokenizing(monkeypatch) -> None:
     monkeypatch.setattr(DatasetHolder, "_prompt_tokens_estimate", None)
     calls = []
