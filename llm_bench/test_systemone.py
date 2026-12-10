@@ -261,15 +261,17 @@ _HISTOGRAM = {
 
 def test_state_mix_parse_spreads_bins_and_normalises() -> None:
     mix = parse_systemone_state_tokens_mix(json.dumps(_HISTOGRAM))
-    sizes = [s for s, _ in mix]
+    sizes = [s for s, _, _ in mix]
     assert sizes == sorted(sizes)
-    assert abs(sum(w for _, w in mix) - 1) < 1e-9
+    assert abs(sum(w for _, w, _ in mix) - 1) < 1e-9
     # 4 evenly spaced points per non-empty bin; the zero-share bin adds nothing
     assert len(mix) == 12
     assert sizes[0] == 150 and sizes[-1] == 2813
     assert max(sizes) < 3000
     # A bin's share is split evenly over its points
-    assert abs(sum(w for s, w in mix if 500 <= s < 1500) - 0.5) < 1e-9
+    assert abs(sum(w for s, w, _ in mix if 500 <= s < 1500) - 0.5) < 1e-9
+    # Each point carries its bin's top as the largest state that stays in the bin
+    assert {m for s, _, m in mix if 500 <= s < 1500} == {1500}
 
 
 def test_state_mix_parse_cap_overhead_and_file(tmp_path) -> None:
@@ -278,15 +280,18 @@ def test_state_mix_parse_cap_overhead_and_file(tmp_path) -> None:
     path.write_text(json.dumps(spec))
     mix = parse_systemone_state_tokens_mix(f"@{path}")
     # [100,500) -> 300-100; [500,1500) capped to [500,1000) -> 750-100; [1500,3000) starts above the cap
-    assert [s for s, _ in mix] == [200, 650]
-    assert [round(w, 6) for _, w in mix] == [round(0.2 / 0.7, 6), round(0.5 / 0.7, 6)]
+    assert [s for s, _, _ in mix] == [200, 650]
+    assert [round(w, 6) for _, w, _ in mix] == [round(0.2 / 0.7, 6), round(0.5 / 0.7, 6)]
+    # The bins' tops (500, and the cap 1000) less the overhead
+    assert [m for _, _, m in mix] == [400, 900]
 
 
-def test_state_mix_parse_floors_at_one_token() -> None:
+def test_state_mix_parse_keeps_targets_below_the_overhead() -> None:
+    # The parser doesn't know the smallest state; the dataset raises or rejects these (tests below)
     mix = parse_systemone_state_tokens_mix(
         json.dumps({"bins": [{"lo": 0, "hi": 10, "share": 1}], "overhead_tokens": 50, "points_per_bin": 2})
     )
-    assert mix == [(1, 1.0)]
+    assert mix == [(-47, 0.5, -40), (-42, 0.5, -40)]
 
 
 @pytest.mark.parametrize(
@@ -310,9 +315,15 @@ def test_state_mix_parse_errors(spec, message) -> None:
     assert message in str(e.value)
 
 
-def test_state_mix_sizes_land_near_targets() -> None:
-    tokenizer = RoundTripWordTokenizer()
-    mix = [(300, 0.25), (1200, 0.5), (4000, 0.25)]
+def _mix(*pairs) -> list[tuple[int, float, int]]:
+    """(target, weight) pairs as parser triples, with bins wide enough not to bind."""
+    return [(t, w, t * 2) for t, w in pairs]
+
+
+@pytest.mark.parametrize("word_tokenizer", [False, True])
+def test_state_mix_sizes_land_at_or_just_under_targets(word_tokenizer) -> None:
+    tokenizer = RoundTripWordTokenizer() if word_tokenizer else None
+    mix = _mix((300, 0.25), (1200, 0.5), (4000, 0.25))
     ds = _dataset(tokenizer=tokenizer, state_mix=mix)
     seen = {}
     for _ in range(300):
@@ -320,28 +331,67 @@ def test_state_mix_sizes_land_near_targets() -> None:
         assert tokens == ds.count_tokens(json.dumps(payload["state"]))
         seen[tokens] = payload
     assert len(seen) == 3
-    for (target, _), actual in zip(mix, sorted(seen)):
-        assert target <= actual <= target * 1.05 + 20
+    for (target, _, _), actual in zip(mix, sorted(seen)):
+        assert target - 3 <= actual <= target
+
+
+@pytest.mark.parametrize("word_tokenizer", [False, True])
+def test_state_mix_short_bin_stays_in_range(word_tokenizer) -> None:
+    # A whole corpus section is ~55 tokens; a 12-20 token bin must not get one
+    tokenizer = RoundTripWordTokenizer() if word_tokenizer else None
+    probe = _dataset(tokenizer=tokenizer)
+    smallest = probe.count_tokens(json.dumps({"nonce": "0" * 32}))
+    lo, hi = smallest, smallest + 8
+    mix = parse_systemone_state_tokens_mix(
+        json.dumps({"bins": [{"lo": lo, "hi": hi, "share": 1}], "max_tokens": hi, "points_per_bin": 1})
+    )
+    ds = _dataset(tokenizer=tokenizer, state_mix=mix)
+    for _ in range(20):
+        payload, tokens = next(ds)
+        assert tokens == ds.count_tokens(json.dumps(payload["state"]))
+        assert lo <= tokens <= hi
+
+
+def test_state_mix_target_below_smallest_state_is_raised_within_its_bin() -> None:
+    probe = _dataset()
+    smallest = probe.count_tokens(json.dumps({"nonce": "0" * 32}))
+    # The overhead leaves a target of ~0, but the bin's top still has room for the bare nonce state
+    mix = parse_systemone_state_tokens_mix(
+        json.dumps({"bins": [{"lo": 100, "hi": 150 + smallest + 5, "share": 1}], "overhead_tokens": 150,
+                    "points_per_bin": 1})
+    )
+    ds = _dataset(state_mix=mix)
+    _, tokens = next(ds)
+    assert smallest <= tokens <= mix[0][2]
+
+
+def test_state_mix_rejects_bin_below_smallest_state() -> None:
+    mix = parse_systemone_state_tokens_mix(
+        json.dumps({"bins": [{"lo": 100, "hi": 150, "share": 0.1}, {"lo": 150, "hi": 2000, "share": 0.9}],
+                    "overhead_tokens": 150})
+    )
+    with pytest.raises(ValueError, match="--systemone-state-tokens-mix: a bin allows states of at most 0 tokens"):
+        _dataset(state_mix=mix)
 
 
 def test_state_mix_shares_follow_weights() -> None:
-    mix = [(200, 0.1), (600, 0.6), (1500, 0.3)]
+    mix = _mix((200, 0.1), (600, 0.6), (1500, 0.3))
     ds = _dataset(state_mix=mix)
-    sizes = {t[1]: target for t, (target, _) in zip(ds._mix[0], mix)}
-    counts = {target: 0 for target, _ in mix}
+    sizes = {t[1]: target for t, (target, _, _) in zip(ds._mix[0], mix)}
+    counts = {target: 0 for target, _, _ in mix}
     n = 10_000
     for _ in range(n):
         _, tokens = next(ds)
         counts[sizes[tokens]] += 1
-    for target, weight in mix:
+    for target, weight, _ in mix:
         assert abs(counts[target] / n - weight) < 0.02
     # The mean reported for logs is the weighted mean of the template sizes
-    expected = sum(w * t[1] for (_, w), t in zip(mix, ds._mix[0]))
+    expected = sum(w * t[1] for (_, w, _), t in zip(mix, ds._mix[0]))
     assert ds.state_tokens == round(expected)
 
 
 def test_state_mix_states_stay_unique_and_lead_with_nonce() -> None:
-    ds = _dataset(state_mix=[(400, 0.5), (900, 0.5)])
+    ds = _dataset(state_mix=_mix((400, 0.5), (900, 0.5)))
     nonces = set()
     for _ in range(50):
         payload, _ = next(ds)
@@ -352,7 +402,7 @@ def test_state_mix_states_stay_unique_and_lead_with_nonce() -> None:
 
 def test_state_mix_templates_shared_across_workers() -> None:
     tokenizer = RoundTripWordTokenizer()
-    mix = [(500, 0.5), (1500, 0.5)]
+    mix = _mix((500, 0.5), (1500, 0.5))
     a = _dataset(tokenizer=tokenizer, state_mix=mix, seed=1)
     b = _dataset(tokenizer=tokenizer, state_mix=mix, seed=2)
     for (sa, ta), (sb, tb) in zip(a._mix[0], b._mix[0]):
@@ -364,7 +414,7 @@ def test_state_mix_templates_shared_across_workers() -> None:
 
 
 def test_state_mix_same_seed_same_draws() -> None:
-    mix = [(300, 0.3), (700, 0.7)]
+    mix = _mix((300, 0.3), (700, 0.7))
     a, b = _dataset(state_mix=mix, seed=7), _dataset(state_mix=mix, seed=7)
     assert [next(a)[1] for _ in range(30)] == [next(b)[1] for _ in range(30)]
 

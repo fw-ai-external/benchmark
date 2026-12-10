@@ -655,7 +655,7 @@ _SYSTEMONE_MIX_TEMPLATES: dict[tuple, tuple[dict[str, str], int]] = {}
 _SYSTEMONE_MIX_CORPUS_TOKENS: dict[tuple, list[int]] = {}
 
 
-def parse_systemone_state_tokens_mix(text: str) -> list[tuple[int, float]]:
+def parse_systemone_state_tokens_mix(text: str) -> list[tuple[int, float, int]]:
     """Parse --systemone-state-tokens-mix: inline JSON or @file holding a prompt-length histogram.
 
     `bins` lists {"lo", "hi", "share"} token ranges, e.g. a production tokens-per-request histogram; shares
@@ -663,8 +663,11 @@ def parse_systemone_state_tokens_mix(text: str) -> list[tuple[int, float]]:
     `overhead_tokens` is subtracted from every size (tokens the histogram counts outside the state, such as the
     chat template and the questions), and `points_per_bin` (default 4) is how many evenly spaced sizes stand in
     for each range, so sizes spread across the range as a uniform draw would. Other fields are ignored, so a
-    profile that also records its source can be passed as is. Returns (state_tokens, weight) pairs, weights
-    summing to 1, one per distinct size.
+    profile that also records its source can be passed as is. Returns (state_tokens, weight, max_state_tokens)
+    triples, weights summing to 1, one per distinct size: max_state_tokens is the bin's top minus the overhead,
+    the largest state that still lands in the bin. A target can be below what a state can hold (the overhead
+    alone can fill a short bin); SystemOneDataset raises it to the smallest state it can build, or rejects the
+    bin if even that leaves the bin.
     """
     where = "--systemone-state-tokens-mix"
     raw = text.strip()
@@ -692,7 +695,7 @@ def parse_systemone_state_tokens_mix(text: str) -> list[tuple[int, float]]:
     if overhead < 0:
         raise ValueError(f"{where}: 'overhead_tokens' must be >= 0, got {overhead!r}")
 
-    weights: dict[int, float] = {}
+    weights: dict[tuple[int, int], float] = {}
     for i, b in enumerate(spec["bins"]):
         if not isinstance(b, dict):
             raise ValueError(f"{where}: bins[{i}] must be an object")
@@ -704,14 +707,15 @@ def parse_systemone_state_tokens_mix(text: str) -> list[tuple[int, float]]:
         if share == 0 or lo >= max_tokens:
             continue
         hi = min(hi, max_tokens)
+        max_state = math.floor(hi - overhead)
         for k in range(points):
             size = lo + (k + 0.5) * (hi - lo) / points
-            state = max(1, math.floor(size - overhead + 0.5))
-            weights[state] = weights.get(state, 0.0) + share / points
+            state = math.floor(size - overhead + 0.5)
+            weights[(state, max_state)] = weights.get((state, max_state), 0.0) + share / points
     total = sum(weights.values())
     if total <= 0:
         raise ValueError(f"{where}: no bin has a positive share below max_tokens")
-    return [(state, w / total) for state, w in sorted(weights.items())]
+    return [(state, w / total, max_state) for (state, max_state), w in sorted(weights.items())]
 
 
 def systemone_option_key(index: int) -> str:
@@ -751,7 +755,7 @@ class SystemOneDataset:
         question_tokens: int,
         unique_state: bool,
         seed: int,
-        state_mix: Optional[list[tuple[int, float]]] = None,
+        state_mix: Optional[list[tuple[int, float, int]]] = None,
     ):
         if num_questions < 1:
             raise ValueError("--systemone-num-questions must be >= 1")
@@ -772,8 +776,24 @@ class SystemOneDataset:
         self._fixed_nonce = "%032x" % self._rng.getrandbits(128)
         self._mix: Optional[tuple[list[tuple[dict[str, str], int]], list[float]]] = None
         if state_mix:
-            templates = [self._mix_template(size) for size, _ in state_mix]
-            cumulative = list(itertools.accumulate(weight for _, weight in state_mix))
+            # The nonce wrapper alone is the smallest state; a target under it is raised to it if that still
+            # fits the bin, and a bin it doesn't fit can't be produced at all
+            smallest = self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS}))
+            for size, _, max_state in state_mix:
+                if max_state < smallest:
+                    raise ValueError(
+                        f"--systemone-state-tokens-mix: a bin allows states of at most {max_state} tokens after "
+                        f"overhead_tokens, below the smallest state this generator builds ({smallest} tokens); "
+                        "drop or merge that bin, or lower overhead_tokens"
+                    )
+            templates = [self._mix_template(max(size, smallest)) for size, _, _ in state_mix]
+            for (size, _, max_state), (_, tokens) in zip(state_mix, templates):
+                if tokens > max_state:  # trimming keeps tokens <= target <= max_state; guard the invariant
+                    raise ValueError(
+                        f"--systemone-state-tokens-mix: built a {tokens}-token state for a bin that allows "
+                        f"{max_state} (target {size})"
+                    )
+            cumulative = list(itertools.accumulate(weight for _, weight, _ in state_mix))
             self._mix = (templates, cumulative)
             # The fixed-state path and anything that wants one size see the most likely template
             self._sections = max(zip(state_mix, templates), key=lambda p: p[0][1])[1][0]
@@ -793,7 +813,7 @@ class SystemOneDataset:
         }
         if self._mix is not None:
             # Weighted mean of the mix, for logs and the prompt-size estimate; requests report their own size
-            self.state_tokens = round(sum(weight * t[1] for (_, weight), t in zip(state_mix, self._mix[0])))
+            self.state_tokens = round(sum(weight * t[1] for (_, weight, _), t in zip(state_mix, self._mix[0])))
         else:
             self.state_tokens = self.count_tokens(self._serialize_state(self._fixed_nonce))
         self.question_tokens = [self.count_tokens(q["instructions"]) for q in self._questions.values()]
@@ -827,7 +847,9 @@ class SystemOneDataset:
 
     def _mix_template(self, state_tokens: int) -> tuple[dict[str, str], int]:
         """One state template per size, shared by every worker in the process (built from the corpus in file
-        order, so it doesn't depend on the worker's seed)."""
+        order, so it doesn't depend on the worker's seed). Unlike the fixed size, which may end a little over,
+        the template never exceeds its target: whole corpus sections can overshoot a short histogram bin by
+        far, so the last section is cut back against the real serialization."""
         key = (self._tokenizer, self._path, state_tokens)
         cached = _SYSTEMONE_MIX_TEMPLATES.get(key)
         if cached is None:
@@ -837,9 +859,37 @@ class SystemOneDataset:
                 corpus_tokens = [self.count_tokens(json.dumps(t)) for t in self._corpus]
                 _SYSTEMONE_MIX_CORPUS_TOKENS[corpus_key] = corpus_tokens
             sections = self._build_sections(state_tokens, self._corpus, corpus_tokens)
-            tokens = self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS, **sections}))
+            sections, tokens = self._trim_to(sections, state_tokens)
             cached = _SYSTEMONE_MIX_TEMPLATES[key] = (sections, tokens)
         return cached
+
+    def _trim_to(self, sections: dict[str, str], state_tokens: int) -> tuple[dict[str, str], int]:
+        """Cut the last section so the serialized state is at most state_tokens, as close under as a cut by
+        characters gets (a token or so); drop it if even its key overshoots. Returns (sections, tokens)."""
+
+        def measure(secs: dict[str, str]) -> int:
+            return self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS, **secs}))
+
+        tokens = measure(sections)
+        if tokens <= state_tokens or not sections:
+            return sections, tokens
+        sections = dict(sections)
+        last = next(reversed(sections))
+        text = sections[last]
+        sections[last] = ""
+        if measure(sections) > state_tokens:
+            del sections[last]
+            return self._trim_to(sections, state_tokens)
+        lo, hi = 0, len(text)  # longest prefix that fits: lo fits, hi + 1 doesn't
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            sections[last] = text[:mid]
+            if measure(sections) <= state_tokens:
+                lo = mid
+            else:
+                hi = mid - 1
+        sections[last] = text[:lo]
+        return sections, measure(sections)
 
     def _build_instructions(self, index: int, question_tokens: int) -> str:
         text = f"Which option best describes the state for check {index}?"
@@ -5864,7 +5914,7 @@ class LLMUser(HttpUser):
             if state_mix_arg:
                 # The target mean replaces the unused fixed size; the mix is named by its file (or "inline")
                 state_mix = parse_systemone_state_tokens_mix(state_mix_arg)
-                logging_params["state_tokens"] = round(sum(size * weight for size, weight in state_mix))
+                logging_params["state_tokens"] = round(sum(max(size, 0) * weight for size, weight, _ in state_mix))
                 logging_params["state_tokens_mix"] = (
                     os.path.splitext(os.path.basename(state_mix_arg.strip()[1:]))[0]
                     if state_mix_arg.strip().startswith("@")
