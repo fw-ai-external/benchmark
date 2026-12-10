@@ -424,3 +424,40 @@ def test_no_mix_unchanged() -> None:
     _, tokens = next(plain)
     assert tokens == plain.state_tokens
     assert plain._mix is None
+
+
+def test_qps_drain_timeout_defaults() -> None:
+    from load_test import qps_drain_timeout
+
+    assert qps_drain_timeout(argparse.Namespace(qps_drain_timeout=7.5, request_timeout=60.0)) == 7.5
+    assert qps_drain_timeout(argparse.Namespace(qps_drain_timeout=None, request_timeout=60.0)) == 65.0
+    assert qps_drain_timeout(argparse.Namespace(qps_drain_timeout=None, request_timeout=0)) == 120.0
+
+
+def test_timed_qps_end_drains_and_counts_unanswered_requests(monkeypatch) -> None:
+    import types
+
+    import gevent
+    from load_test import InitTracker, LLMUser, RequestOutcomes
+
+    fired, calls = [], []
+    events = types.SimpleNamespace(request=types.SimpleNamespace(fire=lambda **kw: fired.append(kw)))
+    runner = types.SimpleNamespace(stop=lambda: calls.append("stop"), quit=lambda: calls.append("quit"))
+    options = argparse.Namespace(qps=2.0, replay_schedule=None, qps_drain_timeout=0.3, request_timeout=60.0)
+    env = types.SimpleNamespace(parsed_options=options, events=events, runner=runner)
+    monkeypatch.setattr(InitTracker, "environment", env)
+    monkeypatch.setattr(InitTracker, "qps_closed", False)
+    RequestOutcomes.reset()
+    answered = LLMUser._paced_sends.spawn(gevent.sleep, 0.05)  # answers during the drain
+    stuck = LLMUser._paced_sends.spawn(gevent.sleep, 30)  # never answers
+    try:
+        InitTracker._finish_timed_qps()
+        assert InitTracker.qps_closed
+        assert answered.successful() and stuck.dead
+        assert RequestOutcomes.counts == {"unfinished": 1}
+        assert len(fired) == 1
+        assert fired[0]["name"] == "unfinished_at_run_end" and isinstance(fired[0]["exception"], RuntimeError)
+        assert calls == ["stop", "quit"]
+    finally:
+        LLMUser._paced_sends.kill()
+        RequestOutcomes.reset()

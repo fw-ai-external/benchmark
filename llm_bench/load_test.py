@@ -4555,6 +4555,8 @@ class InitTracker:
     max_requests_stop_scheduled = False
     stats_reset_done = False
     spawned = gevent.event.Event()
+    # Set when a timed --qps run reaches its run time: no new sends, only the drain of those in flight
+    qps_closed = False
     late_sends = 0
     last_late_warning = 0.0
 
@@ -4598,6 +4600,37 @@ class InitTracker:
             cls.stop_scheduled = True
             # Use a small delay to ensure the current request completes
             gevent.spawn_later(0.1, cls._do_quit)
+
+    @classmethod
+    def _finish_timed_qps(cls):
+        """End of a timed --qps run: stop sending, wait up to --qps-drain-timeout for the requests in flight, count
+        any still unanswered as failed (outcome "unfinished"), then quit. Quitting at once would leave them out of
+        the summary, so an overloaded rate whose slowest requests were still queued would read as healthy."""
+        cls.qps_closed = True
+        timeout = qps_drain_timeout(cls.environment.parsed_options)
+        pending = len(LLMUser._paced_sends)
+        if pending:
+            logger.info(f"--qps: run time reached; no new sends, waiting up to {timeout:g}s for {pending} in flight")
+            LLMUser._paced_sends.join(timeout=timeout)
+        unfinished = len(LLMUser._paced_sends)
+        if unfinished:
+            # A killed request reports nothing itself (its response context re-raises), so it is counted once, here
+            LLMUser._paced_sends.kill(block=True, timeout=5)
+            logger.warning(
+                f"--qps: {unfinished} request(s) still unanswered {timeout:g}s after the run time; counted as failed"
+            )
+            for _ in range(unfinished):
+                fail = RuntimeError(f"unanswered {timeout:g}s after the run time (--qps-drain-timeout)")
+                RequestOutcomes.record("unfinished")
+                cls.environment.events.request.fire(
+                    request_type="POST",
+                    name="unfinished_at_run_end",
+                    response_time=timeout * 1000,
+                    response_length=0,
+                    exception=fail,
+                    context={},
+                )
+        cls._do_quit()
 
     @classmethod
     def _do_quit(cls):
@@ -4657,7 +4690,9 @@ class InitTracker:
         ):
             delay = float(cls.deferred_run_time_seconds) + start_wait
             logger.info(f"Scheduling stop {delay}s after spawning complete (deferred -t)")
-            gevent.spawn_later(delay, cls.environment.runner.quit)
+            options = getattr(cls.environment, "parsed_options", None)
+            timed_qps = getattr(options, "qps", None) is not None and not getattr(options, "replay_schedule", None)
+            gevent.spawn_later(delay, cls._finish_timed_qps if timed_qps else cls.environment.runner.quit)
             cls.stop_scheduled = True
 
     @classmethod
@@ -5043,6 +5078,19 @@ def request_timeout(options: argparse.Namespace) -> Optional[float]:
     return value if value and value > 0 else None
 
 
+QPS_DRAIN_TIMEOUT_NO_REQUEST_TIMEOUT = 120.0
+
+
+def qps_drain_timeout(options: argparse.Namespace) -> float:
+    """How long a timed --qps run waits for its in-flight requests after the run time: --qps-drain-timeout, else
+    --request-timeout + 5 s (a request still running then has timed out on its own), else 120 s."""
+    value = getattr(options, "qps_drain_timeout", None)
+    if value is not None:
+        return max(0.0, float(value))
+    timeout = request_timeout(options)
+    return QPS_DRAIN_TIMEOUT_NO_REQUEST_TIMEOUT if timeout is None else timeout + 5
+
+
 # Statuses a server answers with when it sheds load
 LOAD_SHED_STATUSES = (429, 503)
 
@@ -5081,7 +5129,7 @@ def _guard_stream(chunks, errors: list):
 class RequestOutcomes:
     """Client-side cancellations and failures by kind, overall and per --shape-mix class."""
 
-    KINDS = ("load_shed", "timeout", "http_299", "cancel_rate", "other_error")
+    KINDS = ("load_shed", "timeout", "http_299", "cancel_rate", "other_error", "unfinished")
     counts: dict = {}
     by_class: dict = {}
 
@@ -6382,6 +6430,9 @@ class LLMUser(HttpUser):
             finally:
                 self.qps_pacer.release()
             return
+        if InitTracker.qps_closed:
+            gevent.sleep(1)  # the run time is over; the drain is waiting for the requests in flight
+            return
         intended, epoch = self.qps_pacer.claim_with_epoch()
         self._pace_and_send(self._prepare_request(), intended, epoch)
 
@@ -6430,6 +6481,8 @@ class LLMUser(HttpUser):
                     InitTracker.warn_late_send(self.qps_pacer.shifts[-1], max_lateness)
         finally:
             self.qps_pacer.untrack(tracked)
+        if InitTracker.qps_closed:
+            return  # its time fell after the run time: it would be sent into the drain, outside the measured window
         SendTimeline.planned.append(claimed)
         if delay < -LATE_SEND_WARNING_SECONDS:
             InitTracker.warn_late_send(-delay, max_lateness)
@@ -7259,6 +7312,15 @@ def init_parser(parser):
         "the window's second half, with its 95%% interval (corrected for the samples' autocorrelation; it needs about "
         "20 samples in that half). A rising count the server doesn't see means requests stuck before the server. 0 "
         "turns it off.",
+    )
+    parser.add_argument(
+        "--qps-drain-timeout",
+        type=float,
+        default=None,
+        help="With --qps and -t: at the run time, sending stops and the run waits up to this many seconds for the "
+        "requests in flight; any still unanswered are counted as failed (requests_unfinished), so they count toward "
+        "--max-fail-ratio instead of dropping out of the summary. Default: --request-timeout + 5 s, or 120 s with no "
+        "request timeout.",
     )
     parser.add_argument(
         "--qps-max-lateness",
@@ -8094,7 +8156,8 @@ def _(environment, **kw):
             f"Test failed: {num_failures}/{num_requests} requests failed ({fail_ratio:.2%}); "
             f"load-shed (429/503) {outcomes['requests_load_shed']}, timeouts {outcomes['requests_timeout']}, "
             f"HTTP {CLIENT_CANCELLED_STATUS} {outcomes['requests_http_299']}, other errors "
-            f"{outcomes['requests_other_error']} (--request-timeout {request_timeout(environment.parsed_options)} s); "
+            f"{outcomes['requests_other_error']}, unanswered at the end {outcomes['requests_unfinished']} "
+            f"(--request-timeout {request_timeout(environment.parsed_options)} s); "
             f"the summary is still written, and the exit code is 1"
         )
         # The summary below is written anyway: an overloaded run's send timing, rate and latency are what its
