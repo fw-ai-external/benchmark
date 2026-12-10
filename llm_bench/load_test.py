@@ -647,6 +647,75 @@ class JsonlDataset:
 
 
 SYSTEMONE_NONCE_CHARS = 32  # uuid4 hex length, so unique and fixed states size identically
+SYSTEMONE_STATE_MIX_POINTS_PER_BIN = 4
+# (tokenizer, corpus path, state tokens) -> (sections, state tokens counted on the real serialization).
+# Built once per process: every worker shares the templates, and the per-request nonce keeps states unique.
+# The tokenizer object itself is the key (None: the chars/token heuristic), so a reused id() can't alias it.
+_SYSTEMONE_MIX_TEMPLATES: dict[tuple, tuple[dict[str, str], int]] = {}
+_SYSTEMONE_MIX_CORPUS_TOKENS: dict[tuple, list[int]] = {}
+
+
+def parse_systemone_state_tokens_mix(text: str) -> list[tuple[int, float, int]]:
+    """Parse --systemone-state-tokens-mix: inline JSON or @file holding a prompt-length histogram.
+
+    `bins` lists {"lo", "hi", "share"} token ranges, e.g. a production tokens-per-request histogram; shares
+    needn't sum to 1. Optional fields: `max_tokens` caps the ranges (a bin starting at or above it is dropped),
+    `overhead_tokens` is subtracted from every size (tokens the histogram counts outside the state, such as the
+    chat template and the questions), and `points_per_bin` (default 4) is how many evenly spaced sizes stand in
+    for each range, so sizes spread across the range as a uniform draw would. Other fields are ignored, so a
+    profile that also records its source can be passed as is. Returns (state_tokens, weight, max_state_tokens)
+    triples, weights summing to 1, one per distinct size: max_state_tokens is the bin's top minus the overhead,
+    the largest state that still lands in the bin. A target can be below what a state can hold (the overhead
+    alone can fill a short bin); SystemOneDataset raises it to the smallest state it can build, or rejects the
+    bin if even that leaves the bin.
+    """
+    where = "--systemone-state-tokens-mix"
+    raw = text.strip()
+    if raw.startswith("@"):
+        with open(raw[1:], "r") as f:
+            raw = f.read()
+    try:
+        spec = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{where}: not valid JSON ({e})")
+    if not isinstance(spec, dict) or not isinstance(spec.get("bins"), list) or not spec["bins"]:
+        raise ValueError(f"{where}: needs a non-empty 'bins' list of {{lo, hi, share}}")
+
+    def number(obj, key, default=None):
+        value = obj.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{where}: '{key}' must be a number, got {value!r}")
+        return value
+
+    max_tokens = number(spec, "max_tokens", math.inf) if spec.get("max_tokens") is not None else math.inf
+    overhead = number(spec, "overhead_tokens", 0)
+    points = spec.get("points_per_bin", SYSTEMONE_STATE_MIX_POINTS_PER_BIN)
+    if isinstance(points, bool) or not isinstance(points, int) or points < 1:
+        raise ValueError(f"{where}: 'points_per_bin' must be an integer >= 1, got {points!r}")
+    if overhead < 0:
+        raise ValueError(f"{where}: 'overhead_tokens' must be >= 0, got {overhead!r}")
+
+    weights: dict[tuple[int, int], float] = {}
+    for i, b in enumerate(spec["bins"]):
+        if not isinstance(b, dict):
+            raise ValueError(f"{where}: bins[{i}] must be an object")
+        lo, hi, share = number(b, "lo"), number(b, "hi"), number(b, "share")
+        if lo < 0 or hi <= lo:
+            raise ValueError(f"{where}: bins[{i}] needs 0 <= lo < hi, got lo={lo!r} hi={hi!r}")
+        if share < 0:
+            raise ValueError(f"{where}: bins[{i}] share must be >= 0, got {share!r}")
+        if share == 0 or lo >= max_tokens:
+            continue
+        hi = min(hi, max_tokens)
+        max_state = math.floor(hi - overhead)
+        for k in range(points):
+            size = lo + (k + 0.5) * (hi - lo) / points
+            state = math.floor(size - overhead + 0.5)
+            weights[(state, max_state)] = weights.get((state, max_state), 0.0) + share / points
+    total = sum(weights.values())
+    if total <= 0:
+        raise ValueError(f"{where}: no bin has a positive share below max_tokens")
+    return [(state, w / total, max_state) for (state, max_state), w in sorted(weights.items())]
 
 
 def systemone_option_key(index: int) -> str:
@@ -686,6 +755,7 @@ class SystemOneDataset:
         question_tokens: int,
         unique_state: bool,
         seed: int,
+        state_mix: Optional[list[tuple[int, float, int]]] = None,
     ):
         if num_questions < 1:
             raise ValueError("--systemone-num-questions must be >= 1")
@@ -696,12 +766,39 @@ class SystemOneDataset:
         self._rng = random.Random(seed)
 
         with open(path, "r") as f:
-            self._texts = [t.strip() for t in f.read().split("\n\n") if t.strip()]
+            corpus = [t.strip() for t in f.read().split("\n\n") if t.strip()]
+        self._path = path
+        self._corpus = corpus
+        self._texts = list(corpus)
         self._rng.shuffle(self._texts)
         self._text_tokens = [self.count_tokens(json.dumps(t)) for t in self._texts]
 
         self._fixed_nonce = "%032x" % self._rng.getrandbits(128)
-        self._sections = self._build_sections(state_tokens)
+        self._mix: Optional[tuple[list[tuple[dict[str, str], int]], list[float]]] = None
+        if state_mix:
+            # The nonce wrapper alone is the smallest state; a target under it is raised to it if that still
+            # fits the bin, and a bin it doesn't fit can't be produced at all
+            smallest = self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS}))
+            for size, _, max_state in state_mix:
+                if max_state < smallest:
+                    raise ValueError(
+                        f"--systemone-state-tokens-mix: a bin allows states of at most {max_state} tokens after "
+                        f"overhead_tokens, below the smallest state this generator builds ({smallest} tokens); "
+                        "drop or merge that bin, or lower overhead_tokens"
+                    )
+            templates = [self._mix_template(max(size, smallest)) for size, _, _ in state_mix]
+            for (size, _, max_state), (_, tokens) in zip(state_mix, templates):
+                if tokens > max_state:  # trimming keeps tokens <= target <= max_state; guard the invariant
+                    raise ValueError(
+                        f"--systemone-state-tokens-mix: built a {tokens}-token state for a bin that allows "
+                        f"{max_state} (target {size})"
+                    )
+            cumulative = list(itertools.accumulate(weight for _, weight, _ in state_mix))
+            self._mix = (templates, cumulative)
+            # The fixed-state path and anything that wants one size see the most likely template
+            self._sections = max(zip(state_mix, templates), key=lambda p: p[0][1])[1][0]
+        else:
+            self._sections = self._build_sections(state_tokens)
         self.question_ids = [f"q{i}" for i in range(num_questions)]
         self._questions = {
             qid: {
@@ -714,7 +811,11 @@ class SystemOneDataset:
             }
             for i, qid in enumerate(self.question_ids)
         }
-        self.state_tokens = self.count_tokens(self._serialize_state(self._fixed_nonce))
+        if self._mix is not None:
+            # Weighted mean of the mix, for logs and the prompt-size estimate; requests report their own size
+            self.state_tokens = round(sum(weight * t[1] for (_, weight, _), t in zip(state_mix, self._mix[0])))
+        else:
+            self.state_tokens = self.count_tokens(self._serialize_state(self._fixed_nonce))
         self.question_tokens = [self.count_tokens(q["instructions"]) for q in self._questions.values()]
 
     def count_tokens(self, text: str) -> int:
@@ -723,7 +824,11 @@ class SystemOneDataset:
         # ~4 chars/token heuristic when no tokenizer is given
         return (len(text) + 3) // 4
 
-    def _build_sections(self, state_tokens: int) -> dict[str, str]:
+    def _build_sections(
+        self, state_tokens: int, texts: Optional[list[str]] = None, text_tokens: Optional[list[int]] = None
+    ) -> dict[str, str]:
+        texts = self._texts if texts is None else texts
+        text_tokens = self._text_tokens if text_tokens is None else text_tokens
         # Nonce key + braces overhead is counted up front so the total lands near the target
         used = self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS}))
         sections = {}
@@ -734,11 +839,57 @@ class SystemOneDataset:
                 used = self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS, **sections}))
                 if used >= state_tokens:
                     return sections
-            text_idx = idx % len(self._texts)
+            text_idx = idx % len(texts)
             key = f"section_{idx}"
-            sections[key] = self._texts[text_idx]
-            used += self._text_tokens[text_idx] + self.count_tokens(f', "{key}": ')
+            sections[key] = texts[text_idx]
+            used += text_tokens[text_idx] + self.count_tokens(f', "{key}": ')
             idx += 1
+
+    def _mix_template(self, state_tokens: int) -> tuple[dict[str, str], int]:
+        """One state template per size, shared by every worker in the process (built from the corpus in file
+        order, so it doesn't depend on the worker's seed). Unlike the fixed size, which may end a little over,
+        the template never exceeds its target: whole corpus sections can overshoot a short histogram bin by
+        far, so the last section is cut back against the real serialization."""
+        key = (self._tokenizer, self._path, state_tokens)
+        cached = _SYSTEMONE_MIX_TEMPLATES.get(key)
+        if cached is None:
+            corpus_key = (self._tokenizer, self._path)
+            corpus_tokens = _SYSTEMONE_MIX_CORPUS_TOKENS.get(corpus_key)
+            if corpus_tokens is None:
+                corpus_tokens = [self.count_tokens(json.dumps(t)) for t in self._corpus]
+                _SYSTEMONE_MIX_CORPUS_TOKENS[corpus_key] = corpus_tokens
+            sections = self._build_sections(state_tokens, self._corpus, corpus_tokens)
+            sections, tokens = self._trim_to(sections, state_tokens)
+            cached = _SYSTEMONE_MIX_TEMPLATES[key] = (sections, tokens)
+        return cached
+
+    def _trim_to(self, sections: dict[str, str], state_tokens: int) -> tuple[dict[str, str], int]:
+        """Cut the last section so the serialized state is at most state_tokens, as close under as a cut by
+        characters gets (a token or so); drop it if even its key overshoots. Returns (sections, tokens)."""
+
+        def measure(secs: dict[str, str]) -> int:
+            return self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS, **secs}))
+
+        tokens = measure(sections)
+        if tokens <= state_tokens or not sections:
+            return sections, tokens
+        sections = dict(sections)
+        last = next(reversed(sections))
+        text = sections[last]
+        sections[last] = ""
+        if measure(sections) > state_tokens:
+            del sections[last]
+            return self._trim_to(sections, state_tokens)
+        lo, hi = 0, len(text)  # longest prefix that fits: lo fits, hi + 1 doesn't
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            sections[last] = text[:mid]
+            if measure(sections) <= state_tokens:
+                lo = mid
+            else:
+                hi = mid - 1
+        sections[last] = text[:lo]
+        return sections, measure(sections)
 
     def _build_instructions(self, index: int, question_tokens: int) -> str:
         text = f"Which option best describes the state for check {index}?"
@@ -758,7 +909,12 @@ class SystemOneDataset:
 
     def __next__(self):
         nonce = uuid.uuid4().hex if self._unique_state else self._fixed_nonce
-        return {"state": self.make_state(nonce), "questions": self._questions}, self.state_tokens
+        if self._mix is None:
+            return {"state": self.make_state(nonce), "questions": self._questions}, self.state_tokens
+        templates, cumulative = self._mix
+        index = min(bisect.bisect_right(cumulative, self._rng.random() * cumulative[-1]), len(templates) - 1)
+        sections, tokens = templates[index]
+        return {"state": {"nonce": nonce, **sections}, "questions": self._questions}, tokens
 
     def __iter__(self):
         return self
@@ -4399,6 +4555,8 @@ class InitTracker:
     max_requests_stop_scheduled = False
     stats_reset_done = False
     spawned = gevent.event.Event()
+    # Set when a timed --qps run reaches its run time: no new sends, only the drain of those in flight
+    qps_closed = False
     late_sends = 0
     last_late_warning = 0.0
 
@@ -4442,6 +4600,37 @@ class InitTracker:
             cls.stop_scheduled = True
             # Use a small delay to ensure the current request completes
             gevent.spawn_later(0.1, cls._do_quit)
+
+    @classmethod
+    def _finish_timed_qps(cls):
+        """End of a timed --qps run: stop sending, wait up to --qps-drain-timeout for the requests in flight, count
+        any still unanswered as failed (outcome "unfinished"), then quit. Quitting at once would leave them out of
+        the summary, so an overloaded rate whose slowest requests were still queued would read as healthy."""
+        cls.qps_closed = True
+        timeout = qps_drain_timeout(cls.environment.parsed_options)
+        pending = len(LLMUser._paced_sends)
+        if pending:
+            logger.info(f"--qps: run time reached; no new sends, waiting up to {timeout:g}s for {pending} in flight")
+            LLMUser._paced_sends.join(timeout=timeout)
+        unfinished = len(LLMUser._paced_sends)
+        if unfinished:
+            # A killed request reports nothing itself (its response context re-raises), so it is counted once, here
+            LLMUser._paced_sends.kill(block=True, timeout=5)
+            logger.warning(
+                f"--qps: {unfinished} request(s) still unanswered {timeout:g}s after the run time; counted as failed"
+            )
+            for _ in range(unfinished):
+                fail = RuntimeError(f"unanswered {timeout:g}s after the run time (--qps-drain-timeout)")
+                RequestOutcomes.record("unfinished")
+                cls.environment.events.request.fire(
+                    request_type="POST",
+                    name="unfinished_at_run_end",
+                    response_time=timeout * 1000,
+                    response_length=0,
+                    exception=fail,
+                    context={},
+                )
+        cls._do_quit()
 
     @classmethod
     def _do_quit(cls):
@@ -4501,7 +4690,9 @@ class InitTracker:
         ):
             delay = float(cls.deferred_run_time_seconds) + start_wait
             logger.info(f"Scheduling stop {delay}s after spawning complete (deferred -t)")
-            gevent.spawn_later(delay, cls.environment.runner.quit)
+            options = getattr(cls.environment, "parsed_options", None)
+            timed_qps = getattr(options, "qps", None) is not None and not getattr(options, "replay_schedule", None)
+            gevent.spawn_later(delay, cls._finish_timed_qps if timed_qps else cls.environment.runner.quit)
             cls.stop_scheduled = True
 
     @classmethod
@@ -4887,6 +5078,19 @@ def request_timeout(options: argparse.Namespace) -> Optional[float]:
     return value if value and value > 0 else None
 
 
+QPS_DRAIN_TIMEOUT_NO_REQUEST_TIMEOUT = 120.0
+
+
+def qps_drain_timeout(options: argparse.Namespace) -> float:
+    """How long a timed --qps run waits for its in-flight requests after the run time: --qps-drain-timeout, else
+    --request-timeout + 5 s (a request still running then has timed out on its own), else 120 s."""
+    value = getattr(options, "qps_drain_timeout", None)
+    if value is not None:
+        return max(0.0, float(value))
+    timeout = request_timeout(options)
+    return QPS_DRAIN_TIMEOUT_NO_REQUEST_TIMEOUT if timeout is None else timeout + 5
+
+
 # Statuses a server answers with when it sheds load
 LOAD_SHED_STATUSES = (429, 503)
 
@@ -4925,7 +5129,7 @@ def _guard_stream(chunks, errors: list):
 class RequestOutcomes:
     """Client-side cancellations and failures by kind, overall and per --shape-mix class."""
 
-    KINDS = ("load_shed", "timeout", "http_299", "cancel_rate", "other_error")
+    KINDS = ("load_shed", "timeout", "http_299", "cancel_rate", "other_error", "unfinished")
     counts: dict = {}
     by_class: dict = {}
 
@@ -5676,6 +5880,8 @@ class LLMUser(HttpUser):
             self.environment.parsed_options.rerank or self.environment.parsed_options.embeddings
         ):
             raise ValueError("--systemone is mutually exclusive with --rerank and --embeddings")
+        if self.environment.parsed_options.systemone_state_tokens_mix and not self.environment.parsed_options.systemone:
+            raise ValueError("--systemone-state-tokens-mix needs --systemone")
         self.shape_mix_dataset = None
         if self.environment.parsed_options.shape_mix:
             self._validate_shape_mix_options()
@@ -5748,9 +5954,20 @@ class LLMUser(HttpUser):
                 "num_questions": self.environment.parsed_options.systemone_num_questions,
                 "num_options": self.environment.parsed_options.systemone_num_options,
                 "state_tokens": self.environment.parsed_options.systemone_state_tokens,
+                "state_tokens_mix": "",
                 "question_tokens": self.environment.parsed_options.systemone_question_tokens,
                 "unique_state": self.environment.parsed_options.systemone_unique_state,
             }
+            state_mix_arg = self.environment.parsed_options.systemone_state_tokens_mix
+            if state_mix_arg:
+                # The target mean replaces the unused fixed size; the mix is named by its file (or "inline")
+                state_mix = parse_systemone_state_tokens_mix(state_mix_arg)
+                logging_params["state_tokens"] = round(sum(max(size, 0) * weight for size, weight, _ in state_mix))
+                logging_params["state_tokens_mix"] = (
+                    os.path.splitext(os.path.basename(state_mix_arg.strip()[1:]))[0]
+                    if state_mix_arg.strip().startswith("@")
+                    else "inline"
+                )
 
         if self.environment.parsed_options.shape_mix:
             mix = parse_shape_mix(self.environment.parsed_options.shape_mix)
@@ -5912,12 +6129,17 @@ class LLMUser(HttpUser):
             question_tokens=options.systemone_question_tokens,
             unique_state=options.systemone_unique_state,
             seed=next(_SYSTEMONE_WORKER_SEEDS),
+            state_mix=(
+                parse_systemone_state_tokens_mix(options.systemone_state_tokens_mix)
+                if options.systemone_state_tokens_mix
+                else None
+            ),
         )
         self.dataset = self.systemone_dataset
         self.prompt_tokenizer_tokens = self.systemone_dataset.state_tokens
         ds = self.systemone_dataset
         logger.info(
-            f"systemone: state ~{ds.state_tokens} tokens, "
+            f"systemone: state ~{ds.state_tokens} tokens{' (mix mean)' if options.systemone_state_tokens_mix else ''}, "
             f"{len(ds.question_ids)} questions of ~{max(ds.question_tokens)} tokens"
         )
 
@@ -6208,6 +6430,9 @@ class LLMUser(HttpUser):
             finally:
                 self.qps_pacer.release()
             return
+        if InitTracker.qps_closed:
+            gevent.sleep(1)  # the run time is over; the drain is waiting for the requests in flight
+            return
         intended, epoch = self.qps_pacer.claim_with_epoch()
         self._pace_and_send(self._prepare_request(), intended, epoch)
 
@@ -6256,6 +6481,8 @@ class LLMUser(HttpUser):
                     InitTracker.warn_late_send(self.qps_pacer.shifts[-1], max_lateness)
         finally:
             self.qps_pacer.untrack(tracked)
+        if InitTracker.qps_closed:
+            return  # its time fell after the run time: it would be sent into the drain, outside the measured window
         SendTimeline.planned.append(claimed)
         if delay < -LATE_SEND_WARNING_SECONDS:
             InitTracker.warn_late_send(-delay, max_lateness)
@@ -6932,6 +7159,15 @@ def init_parser(parser):
         help="For systemone: approximate state size in tokens (uses --tokenizer if given, else ~4 chars/token).",
     )
     parser.add_argument(
+        "--systemone-state-tokens-mix",
+        type=str,
+        default=None,
+        help="For systemone: draw each request's state size from a prompt-length histogram instead of "
+        "--systemone-state-tokens. Inline JSON or @file with 'bins': [{lo, hi, share}, ...] and optional "
+        "'max_tokens', 'overhead_tokens' and 'points_per_bin' (see parse_systemone_state_tokens_mix). "
+        "Pair with --qps for open-loop production-shaped traffic.",
+    )
+    parser.add_argument(
         "--systemone-question-tokens",
         type=int,
         default=48,
@@ -7076,6 +7312,15 @@ def init_parser(parser):
         "the window's second half, with its 95%% interval (corrected for the samples' autocorrelation; it needs about "
         "20 samples in that half). A rising count the server doesn't see means requests stuck before the server. 0 "
         "turns it off.",
+    )
+    parser.add_argument(
+        "--qps-drain-timeout",
+        type=float,
+        default=None,
+        help="With --qps and -t: at the run time, sending stops and the run waits up to this many seconds for the "
+        "requests in flight; any still unanswered are counted as failed (requests_unfinished), so they count toward "
+        "--max-fail-ratio instead of dropping out of the summary. Default: --request-timeout + 5 s, or 120 s with no "
+        "request timeout.",
     )
     parser.add_argument(
         "--qps-max-lateness",
@@ -7911,7 +8156,8 @@ def _(environment, **kw):
             f"Test failed: {num_failures}/{num_requests} requests failed ({fail_ratio:.2%}); "
             f"load-shed (429/503) {outcomes['requests_load_shed']}, timeouts {outcomes['requests_timeout']}, "
             f"HTTP {CLIENT_CANCELLED_STATUS} {outcomes['requests_http_299']}, other errors "
-            f"{outcomes['requests_other_error']} (--request-timeout {request_timeout(environment.parsed_options)} s); "
+            f"{outcomes['requests_other_error']}, unanswered at the end {outcomes['requests_unfinished']} "
+            f"(--request-timeout {request_timeout(environment.parsed_options)} s); "
             f"the summary is still written, and the exit code is 1"
         )
         # The summary below is written anyway: an overloaded run's send timing, rate and latency are what its
