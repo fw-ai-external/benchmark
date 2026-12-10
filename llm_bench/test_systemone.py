@@ -10,6 +10,7 @@ from locust.stats import RequestStats
 from load_test import (
     FireworksProvider,
     SystemOneDataset,
+    parse_systemone_state_tokens_mix,
     systemone_option_key,
     systemone_summary_entries,
     validate_systemone_response,
@@ -243,3 +244,133 @@ def test_record_systemone_server_timings(monkeypatch) -> None:
     load_test.record_systemone_server_timings({"fireworks-prefill-queue-duration": ""})
 
     assert recorded == [("server_side_prefill_latency", pytest.approx(22.0))]
+
+
+# --- --systemone-state-tokens-mix ---
+
+_HISTOGRAM = {
+    "source": "ignored extra field",
+    "bins": [
+        {"lo": 100, "hi": 500, "share": 0.2},
+        {"lo": 500, "hi": 1500, "share": 0.5},
+        {"lo": 1500, "hi": 3000, "share": 0.3},
+        {"lo": 3000, "hi": 9000, "share": 0.0},
+    ],
+}
+
+
+def test_state_mix_parse_spreads_bins_and_normalises() -> None:
+    mix = parse_systemone_state_tokens_mix(json.dumps(_HISTOGRAM))
+    sizes = [s for s, _ in mix]
+    assert sizes == sorted(sizes)
+    assert abs(sum(w for _, w in mix) - 1) < 1e-9
+    # 4 evenly spaced points per non-empty bin; the zero-share bin adds nothing
+    assert len(mix) == 12
+    assert sizes[0] == 150 and sizes[-1] == 2813
+    assert max(sizes) < 3000
+    # A bin's share is split evenly over its points
+    assert abs(sum(w for s, w in mix if 500 <= s < 1500) - 0.5) < 1e-9
+
+
+def test_state_mix_parse_cap_overhead_and_file(tmp_path) -> None:
+    spec = dict(_HISTOGRAM, max_tokens=1000, overhead_tokens=100, points_per_bin=1)
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(spec))
+    mix = parse_systemone_state_tokens_mix(f"@{path}")
+    # [100,500) -> 300-100; [500,1500) capped to [500,1000) -> 750-100; [1500,3000) starts above the cap
+    assert [s for s, _ in mix] == [200, 650]
+    assert [round(w, 6) for _, w in mix] == [round(0.2 / 0.7, 6), round(0.5 / 0.7, 6)]
+
+
+def test_state_mix_parse_floors_at_one_token() -> None:
+    mix = parse_systemone_state_tokens_mix(
+        json.dumps({"bins": [{"lo": 0, "hi": 10, "share": 1}], "overhead_tokens": 50, "points_per_bin": 2})
+    )
+    assert mix == [(1, 1.0)]
+
+
+@pytest.mark.parametrize(
+    "spec, message",
+    [
+        ("not json", "not valid JSON"),
+        ({"bins": []}, "non-empty 'bins'"),
+        ({"bins": [{"lo": 5, "hi": 5, "share": 1}]}, "0 <= lo < hi"),
+        ({"bins": [{"lo": 0, "hi": 5, "share": -1}]}, "share must be >= 0"),
+        ({"bins": [{"lo": 0, "hi": 5, "share": 0}]}, "no bin has a positive share"),
+        ({"bins": [{"lo": 10, "hi": 20, "share": 1}], "max_tokens": 10}, "no bin has a positive share"),
+        ({"bins": [{"lo": 0, "hi": 5, "share": 1}], "points_per_bin": 0}, "points_per_bin"),
+        ({"bins": [{"lo": 0, "hi": 5, "share": "1"}]}, "'share' must be a number"),
+        ({"bins": [{"lo": 0, "hi": 5, "share": 1}], "overhead_tokens": -1}, "overhead_tokens"),
+    ],
+)
+def test_state_mix_parse_errors(spec, message) -> None:
+    text = spec if isinstance(spec, str) else json.dumps(spec)
+    with pytest.raises(ValueError, match="--systemone-state-tokens-mix") as e:
+        parse_systemone_state_tokens_mix(text)
+    assert message in str(e.value)
+
+
+def test_state_mix_sizes_land_near_targets() -> None:
+    tokenizer = RoundTripWordTokenizer()
+    mix = [(300, 0.25), (1200, 0.5), (4000, 0.25)]
+    ds = _dataset(tokenizer=tokenizer, state_mix=mix)
+    seen = {}
+    for _ in range(300):
+        payload, tokens = next(ds)
+        assert tokens == ds.count_tokens(json.dumps(payload["state"]))
+        seen[tokens] = payload
+    assert len(seen) == 3
+    for (target, _), actual in zip(mix, sorted(seen)):
+        assert target <= actual <= target * 1.05 + 20
+
+
+def test_state_mix_shares_follow_weights() -> None:
+    mix = [(200, 0.1), (600, 0.6), (1500, 0.3)]
+    ds = _dataset(state_mix=mix)
+    sizes = {t[1]: target for t, (target, _) in zip(ds._mix[0], mix)}
+    counts = {target: 0 for target, _ in mix}
+    n = 10_000
+    for _ in range(n):
+        _, tokens = next(ds)
+        counts[sizes[tokens]] += 1
+    for target, weight in mix:
+        assert abs(counts[target] / n - weight) < 0.02
+    # The mean reported for logs is the weighted mean of the template sizes
+    expected = sum(w * t[1] for (_, w), t in zip(mix, ds._mix[0]))
+    assert ds.state_tokens == round(expected)
+
+
+def test_state_mix_states_stay_unique_and_lead_with_nonce() -> None:
+    ds = _dataset(state_mix=[(400, 0.5), (900, 0.5)])
+    nonces = set()
+    for _ in range(50):
+        payload, _ = next(ds)
+        assert next(iter(payload["state"])) == "nonce"
+        nonces.add(payload["state"]["nonce"])
+    assert len(nonces) == 50
+
+
+def test_state_mix_templates_shared_across_workers() -> None:
+    tokenizer = RoundTripWordTokenizer()
+    mix = [(500, 0.5), (1500, 0.5)]
+    a = _dataset(tokenizer=tokenizer, state_mix=mix, seed=1)
+    b = _dataset(tokenizer=tokenizer, state_mix=mix, seed=2)
+    for (sa, ta), (sb, tb) in zip(a._mix[0], b._mix[0]):
+        assert sa is sb and ta == tb
+    # Seeds still decide each worker's draw order
+    draws_a = [next(a)[1] for _ in range(40)]
+    draws_b = [next(b)[1] for _ in range(40)]
+    assert draws_a != draws_b
+
+
+def test_state_mix_same_seed_same_draws() -> None:
+    mix = [(300, 0.3), (700, 0.7)]
+    a, b = _dataset(state_mix=mix, seed=7), _dataset(state_mix=mix, seed=7)
+    assert [next(a)[1] for _ in range(30)] == [next(b)[1] for _ in range(30)]
+
+
+def test_no_mix_unchanged() -> None:
+    plain = _dataset()
+    _, tokens = next(plain)
+    assert tokens == plain.state_tokens
+    assert plain._mix is None
