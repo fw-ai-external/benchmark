@@ -599,3 +599,92 @@ def test_summary_carries_the_idle_rule_gap_cv2(monkeypatch) -> None:
         entries[f"{name}_gap_cv2_idle_rule"] = "" if value is None else value
     assert abs(entries["delivered_gap_cv2_idle_rule"] - 3.941529904339976) < 1e-9
     assert entries["intended_gap_cv2_idle_rule"] == 0.0
+
+
+def test_qps_drain_timeout_defaults() -> None:
+    from load_test import qps_drain_timeout
+
+    assert qps_drain_timeout(argparse.Namespace(qps_drain_timeout=7.5, request_timeout=60.0)) == 7.5
+    assert qps_drain_timeout(argparse.Namespace(qps_drain_timeout=None, request_timeout=60.0)) == 65.0
+    assert qps_drain_timeout(argparse.Namespace(qps_drain_timeout=None, request_timeout=0)) == 120.0
+
+
+def test_timed_qps_end_drains_and_counts_unanswered_requests(monkeypatch) -> None:
+    from load_test import ClientCpu, InFlightGauge, InitTracker, LLMUser, RequestOutcomes
+
+    fired, calls = [], []
+    events = SimpleNamespace(request=SimpleNamespace(fire=lambda **kw: fired.append(kw)))
+    runner = SimpleNamespace(stop=lambda: calls.append("stop"), quit=lambda: calls.append("quit"))
+    options = argparse.Namespace(qps=2.0, replay_schedule=None, qps_drain_timeout=0.3, request_timeout=60.0)
+    env = SimpleNamespace(parsed_options=options, events=events, runner=runner)
+    monkeypatch.setattr(InitTracker, "environment", env)
+    monkeypatch.setattr(InitTracker, "qps_closed", False)
+    monkeypatch.setattr(InitTracker, "window_end_wall", None)
+    monkeypatch.setattr(InFlightGauge, "_window_start", None)
+    monkeypatch.setattr(ClientCpu, "_window_start", None)
+    RequestOutcomes.reset()
+    answered = LLMUser._paced_sends.spawn(gevent.sleep, 0.05)  # answers during the drain
+    stuck = LLMUser._paced_sends.spawn(gevent.sleep, 30)  # never answers
+    try:
+        InitTracker._finish_timed_qps()
+        assert InitTracker.qps_closed
+        assert answered.successful() and stuck.dead
+        assert RequestOutcomes.counts == {"unfinished": 1}
+        assert len(fired) == 1
+        assert fired[0]["name"] == "unfinished_at_run_end" and isinstance(fired[0]["exception"], RuntimeError)
+        assert calls == ["stop", "quit"]
+        assert InitTracker.window_end_wall is not None
+    finally:
+        LLMUser._paced_sends.kill()
+        RequestOutcomes.reset()
+
+
+def test_timed_qps_end_on_a_master_quits_without_a_drain(monkeypatch) -> None:
+    from locust.runners import MasterRunner
+
+    from load_test import InitTracker, LLMUser
+
+    calls = []
+    runner = MasterRunner.__new__(MasterRunner)
+    runner.stop, runner.quit = (lambda: calls.append("stop")), (lambda: calls.append("quit"))
+    options = argparse.Namespace(qps=2.0, replay_schedule=None, qps_drain_timeout=30.0, request_timeout=60.0)
+    monkeypatch.setattr(InitTracker, "environment", SimpleNamespace(parsed_options=options, runner=runner))
+    monkeypatch.setattr(InitTracker, "qps_closed", False)
+    monkeypatch.setattr(InitTracker, "window_end_wall", None)
+    assert len(LLMUser._paced_sends) == 0
+    InitTracker._finish_timed_qps()
+    assert calls == ["stop", "quit"] and InitTracker.window_end_wall is None
+
+
+def test_the_drain_is_left_out_of_the_in_flight_trend(monkeypatch) -> None:
+    from load_test import InFlightGauge
+
+    monkeypatch.setattr(InFlightGauge, "_window_start", None)
+    monkeypatch.setattr(InFlightGauge, "_window_end", None)
+    monkeypatch.setattr(InFlightGauge, "samples", [])
+    monkeypatch.setattr(InFlightGauge, "in_flight", 0)
+    InFlightGauge.reset()
+    monkeypatch.setattr(InFlightGauge, "_window_start", InFlightGauge._window_start - 300)
+    # A backlog growing by 4 a minute over the window, then the drain emptying it
+    monkeypatch.setattr(InFlightGauge, "samples", [(t, 2 + 4 * t // 60) for t in range(15, 301, 15)])
+    monkeypatch.setattr(InFlightGauge, "in_flight", 22)
+    InFlightGauge.close()
+    InFlightGauge.samples += [(t, max(0, 22 - (t - 300) // 3)) for t in range(315, 361, 15)]
+    InFlightGauge.in_flight = 0
+    entries = InFlightGauge.summary_entries()
+    assert entries["client_in_flight_end"] == 22
+    assert entries["client_in_flight_slope_per_min"] > 3.5
+    assert not any(s.startswith(("315:", "360:")) for s in entries["client_in_flight_samples"].split(";"))
+
+
+def test_window_rps_stops_at_the_window_end(monkeypatch) -> None:
+    from load_test import InitTracker, window_rps
+
+    stats = SimpleNamespace(start_time=1000.0)
+    # 10 a second over a 100 s window, then 50 answers over a 60 s drain
+    per_sec = {t: 10 for t in range(1000, 1100)} | {t: 1 for t in range(1100, 1150)}
+    entry = SimpleNamespace(stats=stats, num_reqs_per_sec=per_sec, total_rps=1050 / 160)
+    monkeypatch.setattr(InitTracker, "window_end_wall", None)
+    assert window_rps(entry) == 1050 / 160
+    monkeypatch.setattr(InitTracker, "window_end_wall", 1100.0)
+    assert window_rps(entry) == 10.0
