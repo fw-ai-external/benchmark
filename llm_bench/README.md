@@ -129,6 +129,8 @@ SystemOne options:
 - `--systemone-num-options`: criteria per choice question (default 4).
 - `--systemone-state-tokens`: approximate state size in tokens (default 768). Sized with `--tokenizer` if given, otherwise ~4 chars/token.
 - `--systemone-question-tokens`: approximate instructions size per question in tokens (default 48).
+- `--systemone-shape-mix`: draw each request's state size from a `--shape-mix` profile (inline JSON or `@file`) instead of `--systemone-state-tokens`. A class is picked by `weight`; its prompt length is `prompt_tokens`, or is drawn from `uncached_tokens_quantiles` with the strata `--shape-mix-sample-lengths` uses (the class keeps `prompt_tokens` as its mean). SystemOne states share no prefix, so `cached_prompt_tokens`, `prefix_pool_size` and `prefix_popularity` are refused; output fields (`generated_tokens`, `generated_tokens_quantiles`, `reasoning_effort`) are ignored and may be left out. Pair with `--qps` for open-loop, production-shaped traffic.
+- `--systemone-prompt-overhead-tokens`: tokens a prompt holds besides the state (the server's template and the questions), subtracted from each length `--systemone-shape-mix` draws (default 0).
 - `--systemone-unique-state` / `--no-systemone-unique-state`: by default each state starts with a random nonce so every request misses the prefix cache; with `--no-systemone-unique-state` each worker reuses one fixed state (warm-cache path).
 
 A request fails if the status isn't 200 or `answers` doesn't contain exactly the asked question ids. A response with `usage.output_tokens == 0` came from the packed single-pass path; the summary reports `Packed Fraction`, `Questions Per S` (QPS x questions), mean `Input Tokens` and total latency percentiles instead of generation metrics.

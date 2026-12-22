@@ -693,6 +693,114 @@ class JsonlDataset:
 
 
 SYSTEMONE_NONCE_CHARS = 32  # uuid4 hex length, so unique and fixed states size identically
+# (tokenizer, corpus path, state tokens) -> (sections, state tokens counted on the real serialization).
+# Built once per process: every worker shares the templates, and the per-request nonce keeps states unique.
+# The tokenizer object itself is the key (None: the chars/token heuristic), so a reused id() can't alias it.
+_SYSTEMONE_MIX_TEMPLATES: dict[tuple, tuple[dict[str, str], int]] = {}
+_SYSTEMONE_MIX_CORPUS_TOKENS: dict[tuple, list[int]] = {}
+# One stratified draw stream per process (and seed), shared by its users: per-user streams of a few requests each
+# lose the stratification (200 users x 4 requests: the mean state is off by ~3% sd, one stream: ~0.5%)
+_SYSTEMONE_MIX_DRAWS: dict[str, "StratifiedUniform"] = {}
+_SYSTEMONE_MIX_WARNED: set = set()
+# Class fields that only describe chat traffic's shared prefixes: a SystemOne state is unique from its first token
+_SYSTEMONE_REFUSED_CLASS_FIELDS = ("prefix_pool_size", "prefix_popularity")
+_SYSTEMONE_IGNORED_CLASS_FIELDS = ("generated_tokens", "generated_tokens_quantiles", "reasoning_effort")
+
+
+def parse_systemone_shape_mix(text: str, overhead_tokens: int = 0) -> list[tuple[int, float]]:
+    """--systemone-shape-mix as (state_tokens, weight) pairs; parsed once per process (every worker asks, and the
+    file doesn't change during a run), so its warnings are logged once. See _parse_systemone_shape_mix."""
+    return list(_parse_systemone_shape_mix(text, overhead_tokens))
+
+
+@lru_cache(maxsize=None)
+def _parse_systemone_shape_mix(text: str, overhead_tokens: int = 0) -> tuple[tuple[int, float], ...]:
+    """Parse --systemone-shape-mix: a --shape-mix profile (inline JSON or @file, see parse_shape_mix) read as
+    SystemOne state sizes.
+
+    Each request picks a class by its weight. A class's prompt length is its prompt_tokens or, when it has
+    uncached_tokens_quantiles, one length per stratum of those quantiles, drawn by stratum width: the strata and
+    the fit are the ones --shape-mix --shape-mix-sample-lengths uses for a class's uncached tokens
+    (sampling_strata plus the profile's own quantile levels, each stratum's average under LengthQuantiles, fitted
+    so the class keeps prompt_tokens as its mean). Every SystemOne prompt token is uncached (a state starts with a
+    unique nonce), so the quantiles describe the whole prompt, and cached_prompt_tokens, prefix_pool_size and
+    prefix_popularity are refused. Output-side fields (generated_tokens, generated_tokens_quantiles,
+    reasoning_effort) don't apply and are ignored; generated_tokens may be left out. `overhead_tokens` (the
+    server's template and the questions, --systemone-prompt-overhead-tokens) is subtracted from every length to
+    give the state size. Returns (state_tokens, weight) pairs sorted by size, one per distinct size, weights
+    summing to 1. A size can come out below what a state can hold; SystemOneDataset raises it to its smallest state.
+    """
+    where = "--systemone-shape-mix"
+    if isinstance(overhead_tokens, bool) or not isinstance(overhead_tokens, int) or overhead_tokens < 0:
+        raise ValueError(f"--systemone-prompt-overhead-tokens must be an integer >= 0, got {overhead_tokens!r}")
+    raw = text.strip()
+    if raw.startswith("@"):
+        with open(raw[1:], "r") as f:
+            raw = f.read()
+    try:
+        spec = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{where}: not valid JSON ({e})")
+    if not isinstance(spec, dict) or not isinstance(spec.get("classes"), list) or not spec["classes"]:
+        raise ValueError(f"{where}: needs a JSON object with a non-empty 'classes' list (the --shape-mix format)")
+    ignored = set()
+    for i, cls in enumerate(spec["classes"]):
+        if not isinstance(cls, dict):
+            continue  # _parse_shape_mix reports it
+        refused = [k for k in _SYSTEMONE_REFUSED_CLASS_FIELDS if k in cls]
+        if refused:
+            raise ValueError(
+                f"{where}: class {i} sets {refused}; SystemOne states share no prefix, so drop them "
+                "(and cached_prompt_tokens)"
+            )
+        ignored.update(k for k in _SYSTEMONE_IGNORED_CLASS_FIELDS if k in cls)
+        # generated_tokens is required by the chat format but meaningless here
+        spec["classes"][i] = {"generated_tokens": 1, **cls}
+    if ignored:
+        logger.warning(f"{where}: ignoring {sorted(ignored)}; SystemOne answers with scores, not generated text")
+    try:
+        mix = _parse_shape_mix(json.dumps(spec))
+    except ValueError as e:
+        # The chat format's own checks name --shape-mix
+        raise ValueError(re.sub(r"--shape-mix\b(?!-)", where, str(e))) from None
+
+    total_weight = sum(c.weight for c in mix.classes)
+    weights: dict[int, float] = {}
+    for cls in mix.classes:
+        if cls.cached_prompt_tokens > 0:
+            raise ValueError(
+                f"{where}: class {cls.name} has cached_prompt_tokens {cls.cached_prompt_tokens}; SystemOne states "
+                "share no prefix, so every prompt token is uncached (set it to 0)"
+            )
+        share = cls.weight / total_weight
+        if share <= 0:
+            continue
+        points = cls.uncached_tokens_quantiles
+        if not points:
+            lengths = [(float(cls.prompt_tokens), 1.0)]
+        else:
+            bounds = sorted(set(sampling_strata(SHAPE_MIX_TAIL_VARIANTS)) | {q for q, _ in points if 0 < q < 1})
+            widths = [b - a for a, b in zip(bounds, bounds[1:])]
+            dist = LengthQuantiles(points, cap=cls.prompt_tokens_max)
+            how = dist.fit_mean(
+                lambda d: sum(w * d.average(a, b) for w, (a, b) in zip(widths, zip(bounds, bounds[1:])))
+                - cls.prompt_tokens
+            )
+            if how == "scale" and abs(dist.scale - 1) > 0.01:
+                # Quantiles with no interior point (e.g. a histogram bin's {p0, p100}) are only ever scaled; at ~1
+                # the class's mean already matches them
+                logger.warning(
+                    f"{where}: class {cls.name}: no upper tail reaches the mean {cls.prompt_tokens} with the given "
+                    f"quantiles kept; all quantiles scaled by {dist.scale:.3f}"
+                )
+            lengths = [(dist.average(a, b), w) for w, (a, b) in zip(widths, zip(bounds, bounds[1:]))]
+        for length, w in lengths:
+            state = math.floor(length - overhead_tokens + 0.5)
+            weights[state] = weights.get(state, 0.0) + share * w
+    total = sum(weights.values())
+    if total <= 0:
+        raise ValueError(f"{where}: no class has a positive weight")
+    return tuple((state, w / total) for state, w in sorted(weights.items()))
 
 
 def systemone_option_key(index: int) -> str:
@@ -732,6 +840,8 @@ class SystemOneDataset:
         question_tokens: int,
         unique_state: bool,
         seed: int,
+        state_mix: Optional[list[tuple[int, float]]] = None,
+        mix_draws: Optional["StratifiedUniform"] = None,
     ):
         if num_questions < 1:
             raise ValueError("--systemone-num-questions must be >= 1")
@@ -742,12 +852,38 @@ class SystemOneDataset:
         self._rng = random.Random(seed)
 
         with open(path, "r") as f:
-            self._texts = [t.strip() for t in f.read().split("\n\n") if t.strip()]
+            corpus = [t.strip() for t in f.read().split("\n\n") if t.strip()]
+        self._path = path
+        self._corpus = corpus
+        self._texts = list(corpus)
         self._rng.shuffle(self._texts)
         self._text_tokens = [self.count_tokens(json.dumps(t)) for t in self._texts]
 
         self._fixed_nonce = "%032x" % self._rng.getrandbits(128)
-        self._sections = self._build_sections(state_tokens)
+        self._mix: Optional[tuple[list[tuple[dict[str, str], int]], list[float]]] = None
+        if state_mix:
+            # The nonce wrapper alone is the smallest state; a size under it (a short prompt whose overhead leaves
+            # little or no room for a state) is raised to it
+            smallest = self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS}))
+            raised = sum(weight for size, weight in state_mix if size < smallest)
+            message = (
+                f"--systemone-shape-mix: {raised:.2%} of requests draw a state under the smallest one this "
+                f"generator builds ({smallest} tokens) and are sent at that size"
+            )
+            if raised > 0 and message not in _SYSTEMONE_MIX_WARNED:
+                _SYSTEMONE_MIX_WARNED.add(message)  # once per process, not once per user
+                logger.warning(message)
+            templates = [self._mix_template(max(size, smallest)) for size, _ in state_mix]
+            cumulative = list(itertools.accumulate(weight for _, weight in state_mix))
+            self._mix = (templates, cumulative)
+            # Stratified like --shape-mix's sampled lengths, so the realized mean tracks the profile at any n (an
+            # i.i.d. draw of a few hundred requests from a heavy-tailed mix is off by 10% or more). A run passes
+            # the process's shared stream (systemone_mix_draws); alone, the dataset draws from its own
+            self._mix_draws = mix_draws or StratifiedUniform(random.Random(f"systemone-mix:{seed}"))
+            # The fixed-state path and anything that wants one size see the most likely template
+            self._sections = max(zip(state_mix, templates), key=lambda p: p[0][1])[1][0]
+        else:
+            self._sections = self._build_sections(state_tokens)
         self.question_ids = [f"q{i}" for i in range(num_questions)]
         self._questions = {
             qid: {
@@ -760,7 +896,11 @@ class SystemOneDataset:
             }
             for i, qid in enumerate(self.question_ids)
         }
-        self.state_tokens = self.count_tokens(self._serialize_state(self._fixed_nonce))
+        if self._mix is not None:
+            # Weighted mean of the mix, for logs and the prompt-size estimate; requests report their own size
+            self.state_tokens = round(sum(weight * t[1] for (_, weight), t in zip(state_mix, self._mix[0])))
+        else:
+            self.state_tokens = self.count_tokens(self._serialize_state(self._fixed_nonce))
         self.question_tokens = [self.count_tokens(q["instructions"]) for q in self._questions.values()]
 
     def count_tokens(self, text: str) -> int:
@@ -769,7 +909,11 @@ class SystemOneDataset:
         # ~4 chars/token heuristic when no tokenizer is given
         return (len(text) + 3) // 4
 
-    def _build_sections(self, state_tokens: int) -> dict[str, str]:
+    def _build_sections(
+        self, state_tokens: int, texts: Optional[list[str]] = None, text_tokens: Optional[list[int]] = None
+    ) -> dict[str, str]:
+        texts = self._texts if texts is None else texts
+        text_tokens = self._text_tokens if text_tokens is None else text_tokens
         # Nonce key + braces overhead is counted up front so the total lands near the target
         used = self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS}))
         sections = {}
@@ -780,11 +924,57 @@ class SystemOneDataset:
                 used = self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS, **sections}))
                 if used >= state_tokens:
                     return sections
-            text_idx = idx % len(self._texts)
+            text_idx = idx % len(texts)
             key = f"section_{idx}"
-            sections[key] = self._texts[text_idx]
-            used += self._text_tokens[text_idx] + self.count_tokens(f', "{key}": ')
+            sections[key] = texts[text_idx]
+            used += text_tokens[text_idx] + self.count_tokens(f', "{key}": ')
             idx += 1
+
+    def _mix_template(self, state_tokens: int) -> tuple[dict[str, str], int]:
+        """One state template per size, shared by every worker in the process (built from the corpus in file
+        order, so it doesn't depend on the worker's seed). Unlike the fixed size, which may end a little over,
+        the template never exceeds its target: whole corpus sections can overshoot a short histogram bin by
+        far, so the last section is cut back against the real serialization."""
+        key = (self._tokenizer, self._path, state_tokens)
+        cached = _SYSTEMONE_MIX_TEMPLATES.get(key)
+        if cached is None:
+            corpus_key = (self._tokenizer, self._path)
+            corpus_tokens = _SYSTEMONE_MIX_CORPUS_TOKENS.get(corpus_key)
+            if corpus_tokens is None:
+                corpus_tokens = [self.count_tokens(json.dumps(t)) for t in self._corpus]
+                _SYSTEMONE_MIX_CORPUS_TOKENS[corpus_key] = corpus_tokens
+            sections = self._build_sections(state_tokens, self._corpus, corpus_tokens)
+            sections, tokens = self._trim_to(sections, state_tokens)
+            cached = _SYSTEMONE_MIX_TEMPLATES[key] = (sections, tokens)
+        return cached
+
+    def _trim_to(self, sections: dict[str, str], state_tokens: int) -> tuple[dict[str, str], int]:
+        """Cut the last section so the serialized state is at most state_tokens, as close under as a cut by
+        characters gets (a token or so); drop it if even its key overshoots. Returns (sections, tokens)."""
+
+        def measure(secs: dict[str, str]) -> int:
+            return self.count_tokens(json.dumps({"nonce": "0" * SYSTEMONE_NONCE_CHARS, **secs}))
+
+        tokens = measure(sections)
+        if tokens <= state_tokens or not sections:
+            return sections, tokens
+        sections = dict(sections)
+        last = next(reversed(sections))
+        text = sections[last]
+        sections[last] = ""
+        if measure(sections) > state_tokens:
+            del sections[last]
+            return self._trim_to(sections, state_tokens)
+        lo, hi = 0, len(text)  # longest prefix that fits: lo fits, hi + 1 doesn't
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            sections[last] = text[:mid]
+            if measure(sections) <= state_tokens:
+                lo = mid
+            else:
+                hi = mid - 1
+        sections[last] = text[:lo]
+        return sections, measure(sections)
 
     def _build_instructions(self, index: int, question_tokens: int) -> str:
         text = f"Which option best describes the state for check {index}?"
@@ -804,10 +994,50 @@ class SystemOneDataset:
 
     def __next__(self):
         nonce = uuid.uuid4().hex if self._unique_state else self._fixed_nonce
-        return {"state": self.make_state(nonce), "questions": self._questions}, self.state_tokens
+        if self._mix is None:
+            return {"state": self.make_state(nonce), "questions": self._questions}, self.state_tokens
+        templates, cumulative = self._mix
+        index = min(bisect.bisect_right(cumulative, self._mix_draws.next() * cumulative[-1]), len(templates) - 1)
+        sections, tokens = templates[index]
+        return {"state": {"nonce": nonce, **sections}, "questions": self._questions}, tokens
 
     def __iter__(self):
         return self
+
+
+def systemone_mix_draws(key: str) -> "StratifiedUniform":
+    """The process's stratified draw stream for --systemone-shape-mix, shared by every user (see
+    _SYSTEMONE_MIX_DRAWS)."""
+    draws = _SYSTEMONE_MIX_DRAWS.get(key)
+    if draws is None:
+        draws = _SYSTEMONE_MIX_DRAWS[key] = StratifiedUniform(random.Random(f"systemone-mix:{key}"))
+    return draws
+
+
+def build_systemone_dataset(options: argparse.Namespace, seed: int, worker_index: int = 0) -> SystemOneDataset:
+    """The SystemOne dataset a user sends from. Built once before spawning too (see
+    _build_shape_mix_before_spawning), so a mix's size templates exist before the run window starts."""
+    # Only size with a real tokenizer when one is given; otherwise use the chars/token heuristic
+    tokenizer = InitTracker.load_tokenizer(options.tokenizer) if options.tokenizer else None
+    state_mix = (
+        parse_systemone_shape_mix(options.systemone_shape_mix, options.systemone_prompt_overhead_tokens)
+        if options.systemone_shape_mix
+        else None
+    )
+    return SystemOneDataset(
+        path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "limericks.txt"),
+        tokenizer=tokenizer,
+        num_questions=options.systemone_num_questions,
+        num_options=options.systemone_num_options,
+        state_tokens=options.systemone_state_tokens,
+        question_tokens=options.systemone_question_tokens,
+        unique_state=options.systemone_unique_state,
+        seed=seed,
+        state_mix=state_mix,
+        mix_draws=(
+            systemone_mix_draws(f"{resolve_request_seed(options)}:{worker_index}") if state_mix is not None else None
+        ),
+    )
 
 
 SHAPE_CLASS_FIELDS = {
@@ -5368,6 +5598,13 @@ def _build_shape_mix_before_spawning(environment, **_kwargs):
                 DatasetHolder.get_instance(options)
             except Exception as e:
                 logger.warning(f"Dataset setup before spawning failed ({e!r}); users will build it")
+        elif options.systemone and getattr(options, "systemone_shape_mix", None):
+            try:
+                # The mix's size templates (one per size, tokenized against the real serialization: seconds with
+                # a real tokenizer) are built once per process here, outside the run window; users reuse them
+                build_systemone_dataset(options, seed=-1)
+            except Exception as e:
+                logger.warning(f"--systemone-shape-mix setup before spawning failed ({e!r}); users will build it")
         return
     try:
         worker_index = getattr(environment.runner, "worker_index", 0) or 0
@@ -6855,6 +7092,8 @@ class LLMUser(HttpUser):
             self.environment.parsed_options.rerank or self.environment.parsed_options.embeddings
         ):
             raise ValueError("--systemone is mutually exclusive with --rerank and --embeddings")
+        if self.environment.parsed_options.systemone_shape_mix and not self.environment.parsed_options.systemone:
+            raise ValueError("--systemone-shape-mix needs --systemone (for chat traffic use --shape-mix)")
         self.shape_mix_dataset = None
         if self.environment.parsed_options.shape_mix:
             self._validate_shape_mix_options()
@@ -6929,9 +7168,23 @@ class LLMUser(HttpUser):
                 "num_questions": self.environment.parsed_options.systemone_num_questions,
                 "num_options": self.environment.parsed_options.systemone_num_options,
                 "state_tokens": self.environment.parsed_options.systemone_state_tokens,
+                # Kept as state_tokens_mix: downstream readers (e.g. results importers) key on this column
+                "state_tokens_mix": "",
                 "question_tokens": self.environment.parsed_options.systemone_question_tokens,
                 "unique_state": self.environment.parsed_options.systemone_unique_state,
             }
+            state_mix_arg = self.environment.parsed_options.systemone_shape_mix
+            if state_mix_arg:
+                # The target mean replaces the unused fixed size; the mix is named by its file (or "inline")
+                state_mix = parse_systemone_shape_mix(
+                    state_mix_arg, self.environment.parsed_options.systemone_prompt_overhead_tokens
+                )
+                logging_params["state_tokens"] = round(sum(max(size, 0) * weight for size, weight in state_mix))
+                logging_params["state_tokens_mix"] = (
+                    os.path.splitext(os.path.basename(state_mix_arg.strip()[1:]))[0]
+                    if state_mix_arg.strip().startswith("@")
+                    else "inline"
+                )
 
         if self.environment.parsed_options.shape_mix:
             mix = parse_shape_mix(self.environment.parsed_options.shape_mix)
@@ -7083,23 +7336,14 @@ class LLMUser(HttpUser):
 
     def _init_systemone_dataset(self):
         options = self.environment.parsed_options
-        # Only size with a real tokenizer when one is given; otherwise use the chars/token heuristic
-        tokenizer = InitTracker.load_tokenizer(options.tokenizer) if options.tokenizer else None
-        self.systemone_dataset = SystemOneDataset(
-            path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "limericks.txt"),
-            tokenizer=tokenizer,
-            num_questions=options.systemone_num_questions,
-            num_options=options.systemone_num_options,
-            state_tokens=options.systemone_state_tokens,
-            question_tokens=options.systemone_question_tokens,
-            unique_state=options.systemone_unique_state,
-            seed=next(_SYSTEMONE_WORKER_SEEDS),
+        self.systemone_dataset = build_systemone_dataset(
+            options, next(_SYSTEMONE_WORKER_SEEDS), getattr(self.environment.runner, "worker_index", 0) or 0
         )
         self.dataset = self.systemone_dataset
         self.prompt_tokenizer_tokens = self.systemone_dataset.state_tokens
         ds = self.systemone_dataset
         logger.info(
-            f"systemone: state ~{ds.state_tokens} tokens, "
+            f"systemone: state ~{ds.state_tokens} tokens{' (mix mean)' if options.systemone_shape_mix else ''}, "
             f"{len(ds.question_ids)} questions of ~{max(ds.question_tokens)} tokens"
         )
 
@@ -8119,6 +8363,24 @@ def init_parser(parser):
         help="For systemone: approximate state size in tokens (uses --tokenizer if given, else ~4 chars/token).",
     )
     parser.add_argument(
+        "--systemone-shape-mix",
+        type=str,
+        default=None,
+        help="For systemone: draw each request's state size from a --shape-mix profile (inline JSON or @file) "
+        "instead of --systemone-state-tokens. A class is picked by weight; its prompt length is prompt_tokens, or "
+        "is drawn from uncached_tokens_quantiles (the strata --shape-mix-sample-lengths uses), less "
+        "--systemone-prompt-overhead-tokens. Prefix and cache fields are refused, output fields ignored (see "
+        "parse_systemone_shape_mix). Pair with --qps for open-loop production-shaped traffic.",
+    )
+    parser.add_argument(
+        "--systemone-prompt-overhead-tokens",
+        type=int,
+        default=0,
+        help="For --systemone-shape-mix: tokens a request's prompt holds besides the state (the server's template "
+        "and the questions), subtracted from each prompt length the profile gives. Default 0: the profile's lengths "
+        "are state sizes.",
+    )
+    parser.add_argument(
         "--systemone-question-tokens",
         type=int,
         default=48,
@@ -8129,7 +8391,8 @@ def init_parser(parser):
         action=argparse.BooleanOptionalAction,
         default=True,
         help="For systemone: start each state with a random nonce so every request misses the prefix cache. "
-        "With --no-systemone-unique-state each worker reuses one fixed state (warm-cache path).",
+        "With --no-systemone-unique-state each worker reuses one fixed state (warm-cache path); with "
+        "--systemone-shape-mix, one fixed nonce, so states of every size share their leading sections.",
     )
     parser.add_argument(
         "-p",
