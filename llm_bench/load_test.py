@@ -7168,7 +7168,8 @@ class LLMUser(HttpUser):
                 "num_questions": self.environment.parsed_options.systemone_num_questions,
                 "num_options": self.environment.parsed_options.systemone_num_options,
                 "state_tokens": self.environment.parsed_options.systemone_state_tokens,
-                "state_shape_mix": "",
+                # Kept as state_tokens_mix: downstream readers (e.g. results importers) key on this column
+                "state_tokens_mix": "",
                 "question_tokens": self.environment.parsed_options.systemone_question_tokens,
                 "unique_state": self.environment.parsed_options.systemone_unique_state,
             }
@@ -7179,7 +7180,7 @@ class LLMUser(HttpUser):
                     state_mix_arg, self.environment.parsed_options.systemone_prompt_overhead_tokens
                 )
                 logging_params["state_tokens"] = round(sum(max(size, 0) * weight for size, weight in state_mix))
-                logging_params["state_shape_mix"] = (
+                logging_params["state_tokens_mix"] = (
                     os.path.splitext(os.path.basename(state_mix_arg.strip()[1:]))[0]
                     if state_mix_arg.strip().startswith("@")
                     else "inline"
