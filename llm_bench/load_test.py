@@ -3699,6 +3699,9 @@ class InFlightGauge:
     in_flight = 0
     samples: list = []
     _window_start = None
+    # Set by close() when a timed --qps run reaches its run time: the drain after it is not part of the window
+    _window_end = None
+    _in_flight_at_end = 0
     _counted: set = set()
     _started = False
 
@@ -3740,19 +3743,31 @@ class InFlightGauge:
     @classmethod
     def reset(cls) -> None:
         cls._window_start = time.monotonic()
+        cls._window_end = None
         cls.samples = []
+
+    @classmethod
+    def close(cls) -> None:
+        """End the window now (a timed --qps run's run time): the drain that follows sends nothing new, so its
+        falling count would read as a server catching up."""
+        if cls._window_start is not None and cls._window_end is None:
+            cls._window_end = time.monotonic()
+            cls._in_flight_at_end = cls.in_flight
 
     @classmethod
     def summary_entries(cls) -> dict:
         if cls._window_start is None:
             return {}
         # The second half of the window: past the warm-up ramp (one request time), as the server count is fitted
-        span = time.monotonic() - cls._window_start
-        fit = in_flight_slope([(t, v) for t, v in cls.samples if t >= span / 2])
+        closed = cls._window_end is not None
+        span = (cls._window_end if closed else time.monotonic()) - cls._window_start
+        samples = [(t, v) for t, v in cls.samples if t <= span] if closed else cls.samples
+        end = cls._in_flight_at_end if closed else cls.in_flight
+        fit = in_flight_slope([(t, v) for t, v in samples if t >= span / 2])
         return {
-            "client_in_flight_samples": ";".join(f"{t:.0f}:{v}" for t, v in cls.samples),
-            "client_in_flight_max": max((v for _, v in cls.samples), default=cls.in_flight),
-            "client_in_flight_end": cls.in_flight,
+            "client_in_flight_samples": ";".join(f"{t:.0f}:{v}" for t, v in samples),
+            "client_in_flight_max": max((v for _, v in samples), default=end),
+            "client_in_flight_end": end,
             "client_in_flight_slope_per_min": "" if fit is None else fit[0],
             "client_in_flight_slope_ci95_low": "" if fit is None else fit[1],
             "client_in_flight_slope_ci95_high": "" if fit is None else fit[2],
@@ -4919,6 +4934,10 @@ class InitTracker:
     max_requests_stop_scheduled = False
     stats_reset_done = False
     spawned = gevent.event.Event()
+    # Set when a timed --qps run reaches its run time: no new sends, only the drain of those in flight
+    qps_closed = False
+    # Wall-clock time the window closed at (a timed --qps run's run time), for rates over the window alone
+    window_end_wall = None
     late_sends = 0
     last_late_warning = 0.0
 
@@ -4962,6 +4981,50 @@ class InitTracker:
             cls.stop_scheduled = True
             # Use a small delay to ensure the current request completes
             gevent.spawn_later(0.1, cls._do_quit)
+
+    @classmethod
+    def _finish_timed_qps(cls):
+        """End of a timed --qps run: stop sending, wait up to --qps-drain-timeout for the requests in flight, count
+        any still unanswered as failed (outcome "unfinished"), then quit. Quitting at once would leave them out of
+        the summary, so an overloaded rate whose slowest requests were still queued would read as healthy."""
+        cls.qps_closed = True
+        if isinstance(cls.environment.runner, MasterRunner):
+            # The master has nothing in flight, and quitting stops the workers with theirs: no drain
+            logger.warning(
+                "--qps with --processes/--master: the workers stop at the run time and their in-flight requests are "
+                "dropped, not drained or counted; run one process for the drain"
+            )
+            cls._do_quit()
+            return
+        # The window ends here: the drain sends nothing, so it is left out of the rates, in-flight trend and CPU
+        cls.window_end_wall = time.time()
+        InFlightGauge.close()
+        ClientCpu.close()
+        timeout = qps_drain_timeout(cls.environment.parsed_options)
+        pending = len(LLMUser._paced_sends)
+        if pending:
+            logger.info(f"--qps: run time reached; no new sends, waiting up to {timeout:g}s for {pending} in flight")
+            LLMUser._paced_sends.join(timeout=timeout)
+        # A greenlet that just finished may not have left the group yet
+        unfinished = sum(1 for g in list(LLMUser._paced_sends) if not g.dead)
+        if unfinished:
+            # A killed request reports nothing itself (its response context re-raises), so it is counted once, here
+            LLMUser._paced_sends.kill(block=True, timeout=5)
+            logger.warning(
+                f"--qps: {unfinished} request(s) still unanswered {timeout:g}s after the run time; counted as failed"
+            )
+            for _ in range(unfinished):
+                fail = RuntimeError(f"unanswered {timeout:g}s after the run time (--qps-drain-timeout)")
+                RequestOutcomes.record("unfinished")
+                cls.environment.events.request.fire(
+                    request_type="POST",
+                    name="unfinished_at_run_end",
+                    response_time=timeout * 1000,
+                    response_length=0,
+                    exception=fail,
+                    context={},
+                )
+        cls._do_quit()
 
     @classmethod
     def _do_quit(cls):
@@ -5025,7 +5088,9 @@ class InitTracker:
         ):
             delay = float(cls.deferred_run_time_seconds) + start_wait
             logger.info(f"Scheduling stop {delay}s after spawning complete (deferred -t)")
-            gevent.spawn_later(delay, cls.environment.runner.quit)
+            options = getattr(cls.environment, "parsed_options", None)
+            timed_qps = getattr(options, "qps", None) is not None and not getattr(options, "replay_schedule", None)
+            gevent.spawn_later(delay, cls._finish_timed_qps if timed_qps else cls.environment.runner.quit)
             cls.stop_scheduled = True
 
     @classmethod
@@ -5397,6 +5462,7 @@ class ClientCpu:
 
     _samples: list = []
     _window_start = None
+    _window_end = None
     _started = False
 
     @classmethod
@@ -5417,17 +5483,24 @@ class ClientCpu:
     @classmethod
     def reset(cls) -> None:
         cls._window_start = (time.monotonic(), time.process_time())
+        cls._window_end = None
+
+    @classmethod
+    def close(cls) -> None:
+        """End the window now (a timed --qps run's run time): the drain after it is not part of the window."""
+        if cls._window_start is not None and cls._window_end is None:
+            cls._window_end = (time.monotonic(), time.process_time())
 
     @classmethod
     def summary_entries(cls) -> dict:
         if cls._window_start is None:
             return {}
         wall0, cpu0 = cls._window_start
-        wall, cpu = time.monotonic(), time.process_time()
+        wall, cpu = cls._window_end or (time.monotonic(), time.process_time())
         if wall - wall0 <= 0:
             return {}
         mean = 100 * (cpu - cpu0) / (wall - wall0)
-        points = [p for p in cls._samples if p[0] >= wall0] + [(wall, cpu)]
+        points = [p for p in cls._samples if wall0 <= p[0] < wall] + [(wall, cpu)]
         peak = 0.0
         j = 0
         for i in range(len(points)):
@@ -6070,6 +6143,21 @@ def request_timeout(options: argparse.Namespace) -> Optional[float]:
     return value if value and value > 0 else None
 
 
+QPS_DRAIN_TIMEOUT_NO_REQUEST_TIMEOUT = 120.0
+
+
+def qps_drain_timeout(options: argparse.Namespace) -> float:
+    """How long a timed --qps run waits for its in-flight requests after the run time: --qps-drain-timeout, else
+    --request-timeout + 5 s, else 120 s. The default lets a request sent just before the run time finish at the
+    pace the run allows (a streamed request's timeout is per read, so one can still be running then: it is counted
+    unanswered); a caller that wants a shorter overrun on an overloaded server passes the flag."""
+    value = getattr(options, "qps_drain_timeout", None)
+    if value is not None:
+        return max(0.0, float(value))
+    timeout = request_timeout(options)
+    return QPS_DRAIN_TIMEOUT_NO_REQUEST_TIMEOUT if timeout is None else timeout + 5
+
+
 # Statuses a server answers with when it sheds load
 LOAD_SHED_STATUSES = (429, 503)
 
@@ -6108,7 +6196,7 @@ def _guard_stream(chunks, errors: list):
 class RequestOutcomes:
     """Client-side cancellations and failures by kind, overall and per --shape-mix class."""
 
-    KINDS = ("load_shed", "timeout", "http_299", "cancel_rate", "other_error")
+    KINDS = ("load_shed", "timeout", "http_299", "cancel_rate", "other_error", "unfinished")
     counts: dict = {}
     by_class: dict = {}
 
@@ -7390,6 +7478,9 @@ class LLMUser(HttpUser):
             finally:
                 self.qps_pacer.release()
             return
+        if InitTracker.qps_closed:
+            gevent.sleep(1)  # the run time is over; the drain is waiting for the requests in flight
+            return
         intended, epoch = self.qps_pacer.claim_with_epoch()
         self._pace_and_send(self._prepare_request(), intended, epoch)
 
@@ -7438,6 +7529,8 @@ class LLMUser(HttpUser):
                     InitTracker.warn_late_send(self.qps_pacer.shifts[-1], max_lateness)
         finally:
             self.qps_pacer.untrack(tracked)
+        if InitTracker.qps_closed:
+            return  # its time fell after the run time: it would be sent into the drain, outside the measured window
         SendTimeline.planned.append(claimed)
         if delay < -LATE_SEND_WARNING_SECONDS:
             InitTracker.warn_late_send(-delay, max_lateness)
@@ -8271,6 +8364,17 @@ def init_parser(parser):
         help="With --qps or --replay-schedule: seconds between 'Arrivals so far' log lines carrying the delivered gap "
         "CV2 under serving's idle rule (also in the summary as Delivered Gap Cv2 Idle Rule), for a mid-run check. "
         "0 turns it off.",
+    )
+    parser.add_argument(
+        "--qps-drain-timeout",
+        type=float,
+        default=None,
+        help="With --qps and -t: at the run time, sending stops and the run waits up to this many seconds for the "
+        "requests in flight; any still unanswered are counted as failed (requests_unfinished), so they count toward "
+        "--max-fail-ratio instead of dropping out of the summary. The rates, in-flight trend and CPU cover the run time "
+        "only, not the drain. Default: --request-timeout + 5 s, or 120 s with no request timeout (so a run against "
+        "an overloaded server can overrun by that much; pass a shorter value to bound it). Single process only: "
+        "with --processes or --master the workers stop at the run time.",
     )
     parser.add_argument(
         "--qps-max-lateness",
@@ -9146,6 +9250,21 @@ def shape_mix_summary_entries(
     return entries
 
 
+def window_rps(entry) -> float:
+    """An entry's requests per second over the run window. A timed --qps run ends its window at the run time and
+    then drains: answers that arrive in the drain, and the unanswered counted at its end, would stretch locust's
+    total_rps (requests over the time to the last request of any kind), so this counts the requests logged up to
+    the window's end (to the second) over the window's length instead."""
+    end = InitTracker.window_end_wall
+    start = getattr(entry.stats, "start_time", None)
+    if end is None or not start:
+        return entry.total_rps
+    span = end - start
+    if span <= 0:
+        return 0.0
+    return sum(n for t, n in entry.num_reqs_per_sec.items() if t < end) / span
+
+
 def systemone_summary_entries(stats, num_questions: int) -> dict[str, Any]:
     """Systemone summary columns; latency percentiles are appended by the shared summary code."""
     # Locust names the entry after the full request path, which includes any host base path (e.g. /inference).
@@ -9154,7 +9273,7 @@ def systemone_summary_entries(stats, num_questions: int) -> dict[str, Any]:
         None,
     )
     latency_entry = stats.entries.get(("total_latency", "METRIC"))
-    qps = latency_entry.total_rps if latency_entry else 0
+    qps = window_rps(latency_entry) if latency_entry else 0
 
     def _avg(metric_name):
         entry = stats.entries.get((metric_name, "METRIC"))
@@ -9202,7 +9321,8 @@ def _(environment, **kw):
             f"Test failed: {num_failures}/{num_requests} requests failed ({fail_ratio:.2%}); "
             f"load-shed (429/503) {outcomes['requests_load_shed']}, timeouts {outcomes['requests_timeout']}, "
             f"HTTP {CLIENT_CANCELLED_STATUS} {outcomes['requests_http_299']}, other errors "
-            f"{outcomes['requests_other_error']} (--request-timeout {request_timeout(environment.parsed_options)} s); "
+            f"{outcomes['requests_other_error']}, unanswered at the end {outcomes['requests_unfinished']} "
+            f"(--request-timeout {request_timeout(environment.parsed_options)} s); "
             f"the summary is still written, and the exit code is 1"
         )
         # The summary below is written anyway: an overloaded run's send timing, rate and latency are what its
@@ -9271,7 +9391,7 @@ def _(environment, **kw):
 
     # Successful requests (failed ones are in the outcome counts); nothing succeeded: 0
     entries["num_requests"] = total_latency.num_requests if total_latency is not None else 0
-    entries["qps"] = total_latency.total_rps if total_latency is not None else 0.0
+    entries["qps"] = window_rps(total_latency) if total_latency is not None else 0.0
     # A row from a run that failed its --max-fail-ratio (or sent no scored request) must not read as a data
     # point: mark it (N10-145-1)
     entries["failed"] = int(run_failed)
