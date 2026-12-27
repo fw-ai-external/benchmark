@@ -1855,6 +1855,21 @@ def test_t2_a_pair_at_zero_in_both_stays_out_of_the_statistics() -> None:
     assert result["pair_deltas"][0] is None
 
 
+@pytest.mark.parametrize("extra_b", ["0", "10"])
+def test_zero_baselines_do_not_change_the_other_pairs_percentile_floor(extra_b) -> None:
+    metric = "P50 Time To First Token"
+    a = [{metric: "0"}] + [{metric: "110"}] * 3
+    b = [{metric: extra_b}] + [{metric: "120"}] * 3
+    # The three judged pairs move one 10 ms bin. Including the first pair would put both means below 100 ms.
+    (result,) = compare.compare(a, b, 0.03)
+    assert result["judged_pairs"] == 3
+    assert result["noise"] == pytest.approx(10 / 110)
+    if extra_b == "0":
+        assert result["verdict"] == "same"
+    else:
+        assert result["verdict"] == "different: worse where A was 0 (B higher, pair 1); other pairs: same"
+
+
 def test_t2_the_output_shows_a_zero_in_both_pair(tmp_path) -> None:
     a, b = _pairs(
         tmp_path,

@@ -385,9 +385,12 @@ def compare(
         # so its floor is at least a bin's width over the value
         statistical, bin_floor, bin_ms = noise, 0.0, 0.0
         mean_a, mean_b = sum(x for x, _ in pairs) / len(pairs), sum(y for _, y in pairs) / len(pairs)
-        if _is_percentile(column):
-            bin_ms = max(bin_width_ms(mean_a), bin_width_ms(mean_b))
-            bin_floor = bin_ms / max(min(mean_a, mean_b), 1.0)
+        if _is_percentile(column) and valid:
+            # A zero baseline has no relative delta, so it must not shift the bin for the other pairs.
+            judged_a = sum(x for x, _ in pairs if x != 0) / len(valid)
+            judged_b = sum(y for x, y in pairs if x != 0) / len(valid)
+            bin_ms = max(bin_width_ms(judged_a), bin_width_ms(judged_b))
+            bin_floor = bin_ms / max(min(judged_a, judged_b), 1.0)
             noise = max(noise, bin_floor)
         if delta is None:
             judged = "n/a"  # no pair has a baseline to judge a change against
